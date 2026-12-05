@@ -22,6 +22,7 @@ import type {
   RoomPublicLobby,
   RoomSeatMode,
 } from '../game/multiplayerTypes';
+import unoTableFeltImg from '../assets/images/uno_table_felt_1796381733184.jpg';
 import { getTableTheme, TABLE_THEMES } from '../game/themes';
 import {
   AvatarId,
@@ -335,7 +336,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
         style={{ backgroundColor: theme.baseBg }}
       >
         <img
-          src="/src/assets/images/uno_table_felt_1796381733184.jpg"
+          src={unoTableFeltImg}
           alt=""
           aria-hidden="true"
           referrerPolicy="no-referrer"
@@ -879,7 +880,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                         onClick={() =>
                           handleCopyText(
                             'link',
-                            `${window.location.origin}/?room=${activeRoom.code}`
+                            `${window.location.origin}${window.location.pathname}?room=${activeRoom.code}`
                           )
                         }
                         className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-amber-400/20 hover:bg-amber-400/30 border border-amber-300/40 text-xs font-semibold text-amber-200 transition-colors cursor-pointer min-h-[36px]"

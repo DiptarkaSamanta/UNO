@@ -67,3 +67,11 @@ npm run lint
 3. Choose a **Game Mode** and a **Friends & Bots Setup** preset (such as `4 Friends`, `3 Friends + 1 Bot`, `2 Friends + 2 Bots`, or `2 Friends (1v1)`), then click **Create Room & Get Code**.
 4. Share the **6-character Room Code** or click **Copy Invite Link** and send it to your friends.
 5. Friends open the app on their own devices, enter the code (or open the link), and join live. Once all open seats are filled (or converted to Bots), the host clicks **Deal Cards & Start Online Match**.
+
+---
+
+## Deploying to GitHub Pages vs. Full-Stack Hosting
+
+- **GitHub Pages (Solo & Pass-and-Play):** GitHub Pages cannot serve raw `.tsx` files directly from the repository root. Enable **Settings → Pages → Source: GitHub Actions** in your repository so the included `.github/workflows/deploy.yml` workflow builds `dist/` with Vite and deploys it cleanly under `/UNO/`.
+- **Online Room (Friends) on Remote Devices:** Because GitHub Pages is a static file host (no Node.js or WebSocket `/ws` server), **Online Rooms** require deploying the Node server (`npm run build && npm start`) on a Node-capable host (such as Render, Railway, or Fly.io)—or setting `VITE_WS_URL` at build time to point to your deployed WebSocket endpoint (`wss://<your-server>/ws`).
+

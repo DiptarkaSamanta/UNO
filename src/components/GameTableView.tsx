@@ -28,6 +28,7 @@ import {
   getPartnerIndex,
   isWildDrawNoBluffLegal,
 } from '../game/engine';
+import unoTableFeltImg from '../assets/images/uno_table_felt_1796381733184.jpg';
 import { getTableTheme, TABLE_THEMES } from '../game/themes';
 import {
   CardColor,
@@ -737,7 +738,7 @@ export const GameTableView: React.FC<GameTableViewProps> = ({
         style={{ backgroundColor: isDarkSide ? '#12091E' : theme.baseBg }}
       >
         <img
-          src="/src/assets/images/uno_table_felt_1796381733184.jpg"
+          src={unoTableFeltImg}
           alt=""
           aria-hidden="true"
           referrerPolicy="no-referrer"

@@ -41,6 +41,7 @@ export function useMultiplayerRoom({ onSounds, onPartnerSignal }: UseMultiplayer
   const reconnectTimerRef = useRef<number | null>(null);
   const reconnectAttemptRef = useRef(0);
   const intentionallyClosedRef = useRef(false);
+  const didOpenRef = useRef(false);
   const onSoundsRef = useRef(onSounds);
   const onPartnerSignalRef = useRef(onPartnerSignal);
   onSoundsRef.current = onSounds;
@@ -65,14 +66,17 @@ export function useMultiplayerRoom({ onSounds, onPartnerSignal }: UseMultiplayer
     }
 
     intentionallyClosedRef.current = false;
+    didOpenRef.current = false;
     setConnecting(true);
 
+    const configuredWsUrl = (import.meta.env.VITE_WS_URL as string | undefined)?.trim();
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${protocol}//${window.location.host}/ws`;
+    const url = configuredWsUrl || `${protocol}//${window.location.host}/ws`;
     const ws = new WebSocket(url);
     wsRef.current = ws;
 
     ws.onopen = () => {
+      didOpenRef.current = true;
       setConnected(true);
       setConnecting(false);
       reconnectAttemptRef.current = 0;
@@ -154,6 +158,17 @@ export function useMultiplayerRoom({ onSounds, onPartnerSignal }: UseMultiplayer
       wsRef.current = null;
 
       if (intentionallyClosedRef.current) return;
+
+      if (!didOpenRef.current && outgoingQueueRef.current.length > 0) {
+        outgoingQueueRef.current = [];
+        const isStaticPages = window.location.hostname.endsWith('github.io') && !configuredWsUrl;
+        setError(
+          isStaticPages
+            ? 'Online Rooms require the Node.js WebSocket server (npm start). GitHub Pages only hosts Solo & Pass-and-Play unless VITE_WS_URL points to a deployed backend.'
+            : 'Could not reach the multiplayer server. Make sure the Node server is running and try again.'
+        );
+        return;
+      }
 
       let hasSavedRoom = false;
       try {
