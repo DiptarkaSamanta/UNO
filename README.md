@@ -5,6 +5,12 @@ A tactile, 3D-perspective **UNO Tabletop** web game built with React, TypeScript
 ![UNO Tabletop 3D In-Game Preview](./src/assets/images/uno_tabletop_gameplay_1796457872760.jpg)
 
 ---
+## 🌐 Play Online in Your Browser
+
+You can play Mondrian Blocks directly in your browser without installing anything:  
+👉 **[https://diptarkasamanta.github.io/UNO/](https://diptarkasamanta.github.io/UNO/)**
+
+---
 
 ## Features
 
