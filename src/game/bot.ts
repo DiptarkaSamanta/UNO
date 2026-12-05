@@ -6,14 +6,14 @@ import {
   getPartnerIndex,
   isWildDrawNoBluffLegal,
   pickBestColorForHand,
-} from './engine';
-import {
+} from './engine.ts';
+import type {
   BotDifficulty,
   CardColor,
   GameState,
   PartnerSignalKind,
   UnoCard,
-} from './types';
+} from './types.ts';
 
 export interface BotMoveDecision {
   action: 'play' | 'draw';

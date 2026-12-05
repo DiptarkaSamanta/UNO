@@ -1,4 +1,4 @@
-import {
+import type {
   ActionValue,
   CardColor,
   CardFace,
@@ -15,7 +15,7 @@ import {
   PlayerState,
   RoundSummary,
   UnoCard,
-} from './types';
+} from './types.ts';
 
 export const LIGHT_COLORS: LightCardColor[] = ['red', 'yellow', 'green', 'blue'];
 export const DARK_COLORS: DarkCardColor[] = ['pink', 'teal', 'orange', 'purple'];
@@ -693,7 +693,8 @@ export function startNewRound(
   settings: LobbySettings,
   existingPlayers?: PlayerState[],
   nextRoundNumber = 1,
-  nextDealerIndex = 0
+  nextDealerIndex = 0,
+  isRemoteRoom = false
 ): GameState {
   const is2v2 = settings.gameMode === 'teams2v2';
   const isFlip = settings.gameMode === 'flip';
@@ -730,6 +731,7 @@ export function startNewRound(
       calledUno: false,
       unoVulnerable: false,
       powerCardOn: true,
+      remoteDisconnected: existingPlayers ? existingPlayers[idx]?.remoteDisconnected : false,
     };
   });
 
@@ -813,7 +815,7 @@ export function startNewRound(
   const viewingPlayerIndex = getInitialViewingIndex(players, currentPlayerIndex);
   let nextPhaseAfterPass: GameState['phase'] = phase;
 
-  if (humanCount > 1 && players[currentPlayerIndex].type === 'human') {
+  if (!isRemoteRoom && humanCount > 1 && players[currentPlayerIndex].type === 'human') {
     nextPhaseAfterPass = phase;
     phase = 'PASS_DEVICE';
   }

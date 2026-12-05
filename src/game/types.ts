@@ -102,6 +102,8 @@ export interface PlayerState {
   unoVulnerable: boolean;
   /** UNO Flex: Power Card status — true = Green ✓ (Flex Ready), false = Red ✘ (Flipped Off) */
   powerCardOn: boolean;
+  /** Online multiplayer: true when a remote human player is temporarily disconnected */
+  remoteDisconnected?: boolean;
 }
 
 export type PlayDirection = 1 | -1;

@@ -64,6 +64,7 @@ interface GameTableViewProps {
   onToggleColorblind: () => void;
   onOpenRules: () => void;
   onExitToLobby: () => void;
+  roomCode?: string;
 }
 
 const ACTIVE_COLOR_STYLES: Record<
@@ -266,8 +267,11 @@ const OpponentSeat: React.FC<OpponentBadgeProps> = ({
             teamBadge={player.team}
           />
           <div className="min-w-0 flex-1 text-left">
-            <div className="font-display font-bold text-[11px] text-white truncate leading-tight">
-              {player.name}
+            <div className="flex items-center gap-1 font-display font-bold text-[11px] text-white truncate leading-tight">
+              <span className="truncate">{player.name}</span>
+              {player.remoteDisconnected && (
+                <span className="text-[9px] font-semibold text-amber-300 shrink-0">· Off</span>
+              )}
             </div>
             <div className="flex items-center gap-1 text-[10px] font-mono-num text-slate-200 leading-tight mt-0.5">
               <span className={player.hand.length === 1 ? 'text-amber-300 font-bold' : ''}>
@@ -337,6 +341,9 @@ const OpponentSeat: React.FC<OpponentBadgeProps> = ({
               </span>
               {isPartner && (
                 <span className="text-[11px] font-semibold text-sky-300">Partner</span>
+              )}
+              {player.remoteDisconnected && (
+                <span className="text-[11px] font-semibold text-amber-300">Offline</span>
               )}
             </div>
             <div className="flex items-center gap-1.5 font-mono-num text-xs text-slate-200">
@@ -501,7 +508,12 @@ const OpponentSeat: React.FC<OpponentBadgeProps> = ({
           teamBadge={player.team}
         />
         <div className="min-w-0 flex-1 text-left">
-          <div className="font-display font-bold text-sm text-white truncate">{player.name}</div>
+          <div className="flex items-center gap-1 font-display font-bold text-sm text-white truncate">
+            <span className="truncate">{player.name}</span>
+            {player.remoteDisconnected && (
+              <span className="text-[10px] font-semibold text-amber-300 shrink-0">· Off</span>
+            )}
+          </div>
           <div className="flex items-center gap-1 text-xs text-slate-300 font-mono-num">
             <span className={player.hand.length === 1 ? 'text-amber-300 font-bold' : ''}>
               {player.hand.length}c
@@ -561,6 +573,7 @@ export const GameTableView: React.FC<GameTableViewProps> = ({
   onToggleColorblind,
   onOpenRules,
   onExitToLobby,
+  roomCode,
 }) => {
   const handContainerRef = useRef<HTMLDivElement | null>(null);
   const [fanWidth, setFanWidth] = useState<number>(() =>
@@ -766,6 +779,12 @@ export const GameTableView: React.FC<GameTableViewProps> = ({
             </span>
             <span aria-hidden="true" className="text-white/30">·</span>
             <span className="font-mono-num">Round {state.roundNumber}</span>
+            {roomCode && (
+              <>
+                <span aria-hidden="true" className="text-white/30">·</span>
+                <span className="font-mono-num font-bold text-amber-300">Room {roomCode}</span>
+              </>
+            )}
             {settings.allowStacking && !isFlex && (
               <>
                 <span aria-hidden="true" className="text-white/30">·</span>

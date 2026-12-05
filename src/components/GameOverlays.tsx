@@ -589,6 +589,8 @@ export const RoundSummaryModal: React.FC<{
   isMatchOver: boolean;
   targetScore: TargetScore;
   colorblindSymbols: boolean;
+  isOnlineRoom?: boolean;
+  isOnlineHost?: boolean;
   onNextRound: () => void;
   onNewMatch: () => void;
   onBackToLobby: () => void;
@@ -597,6 +599,8 @@ export const RoundSummaryModal: React.FC<{
   isMatchOver,
   targetScore,
   colorblindSymbols,
+  isOnlineRoom = false,
+  isOnlineHost = true,
   onNextRound,
   onNewMatch,
   onBackToLobby,
@@ -702,16 +706,20 @@ export const RoundSummaryModal: React.FC<{
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-end gap-3 pt-1">
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
           <button
             type="button"
             onClick={onBackToLobby}
             className="px-4 py-2.5 text-sm font-semibold text-slate-200 hover:text-white bg-white/8 hover:bg-white/15 border border-white/15 rounded-xl transition-colors cursor-pointer min-h-[44px]"
           >
-            Lobby Settings
+            {isOnlineRoom ? (isOnlineHost ? 'Room Lobby' : 'Leave Room') : 'Lobby Settings'}
           </button>
 
-          {isMatchOver ? (
+          {isOnlineRoom && !isOnlineHost ? (
+            <span className="text-xs sm:text-sm font-medium text-slate-300">
+              Waiting for room host to deal next hand...
+            </span>
+          ) : isMatchOver ? (
             <button
               type="button"
               onClick={onNewMatch}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FlexChoiceModal,
   PassDeviceCurtain,
@@ -16,39 +16,42 @@ import {
   shouldBotCatchUno,
 } from './game/bot';
 import {
-  applyPowerCardAllRedReset,
-  buildRoundSummary,
   canPlayCard,
-  COLOR_LABELS,
-  drawCardsFromPiles,
-  drawUntilColor,
   getCardFace,
-  getCardLabel,
-  getColorMatchingCards,
-  getHumanCount,
-  getNextPlayerIndex,
-  getOppositeSide,
   getPartnerIndex,
-  isFlexColorOnlyMatch,
-  pickBestColorForHand,
-  sortHand,
   startNewRound,
 } from './game/engine';
+import type { GameSoundCue } from './game/multiplayerTypes';
+import {
+  applyCardPlayReducer,
+  callUnoReducer,
+  cancelFlexChoiceReducer,
+  cancelTargetPlayReducer,
+  cancelWildPlayReducer,
+  catchUnoReducer,
+  executeDrawCardReducer,
+  flexChoiceReducer,
+  keepDrawnCardReducer,
+  playDrawnCardReducer,
+  selectTargetPlayerReducer,
+  selectWildColorReducer,
+  sortHandReducer,
+  wild4ChallengeDecisionReducer,
+} from './game/reducer';
 import { soundFx } from './game/sound';
 import {
   CardColor,
   DEFAULT_LOBBY_SETTINGS,
-  GamePhase,
   GameSpeed,
   GameState,
   LobbySettings,
   PARTNER_QUICK_SIGNALS,
   PartnerSignalKind,
   PartnerSignalMessage,
-  PlayerState,
   TableTheme,
   UnoCard,
 } from './game/types';
+import { useMultiplayerRoom } from './game/useMultiplayerRoom';
 
 const BOT_DELAY_MS: Record<GameSpeed, number> = {
   relaxed: 1200,
@@ -85,38 +88,6 @@ function createIdleLobbyState(): GameState {
   };
 }
 
-function transitionToTurn(
-  players: PlayerState[],
-  currentViewingIndex: number,
-  nextPlayerIndex: number,
-  targetPhase: GamePhase
-): { phase: GamePhase; nextPhaseAfterPass: GamePhase; viewingPlayerIndex: number } {
-  const humanCount = getHumanCount(players);
-  const nextPlayer = players[nextPlayerIndex];
-
-  if (humanCount > 1 && nextPlayer.type === 'human' && nextPlayerIndex !== currentViewingIndex) {
-    return {
-      phase: 'PASS_DEVICE',
-      nextPhaseAfterPass: targetPhase,
-      viewingPlayerIndex: nextPlayerIndex,
-    };
-  }
-
-  if (nextPlayer.type === 'human') {
-    return {
-      phase: targetPhase,
-      nextPhaseAfterPass: targetPhase,
-      viewingPlayerIndex: nextPlayerIndex,
-    };
-  }
-
-  return {
-    phase: targetPhase,
-    nextPhaseAfterPass: targetPhase,
-    viewingPlayerIndex: currentViewingIndex,
-  };
-}
-
 export default function App() {
   const [settings, setSettings] = useState<LobbySettings>(() => {
     const prefersReduced =
@@ -133,16 +104,59 @@ export default function App() {
   const [focusedCardIndex, setFocusedCardIndex] = useState(0);
   const [activeSignals, setActiveSignals] = useState<Record<number, PartnerSignalMessage>>({});
 
-  // Stores latest partner tactical request per bot player index so the bot acts on it next turn
   const pendingBotSignalsRef = useRef<Record<number, PartnerSignalKind>>({});
   const signalTimersRef = useRef<Record<number, number>>({});
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
 
+  const playSoundCues = useCallback((cues: GameSoundCue[]) => {
+    const on = settingsRef.current.soundEnabled;
+    for (const cue of cues) {
+      switch (cue) {
+        case 'click':
+          soundFx.click(on);
+          break;
+        case 'play':
+          soundFx.playCard(on);
+          break;
+        case 'draw':
+          soundFx.drawCard(on);
+          break;
+        case 'skip':
+          soundFx.actionSkip(on);
+          break;
+        case 'reverse':
+          soundFx.actionReverse(on);
+          break;
+        case 'uno':
+          soundFx.unoCall(on);
+          break;
+        case 'penalty':
+          soundFx.penalty(on);
+          break;
+        case 'flipLight':
+          soundFx.flipSide(on, false);
+          break;
+        case 'flipDark':
+          soundFx.flipSide(on, true);
+          break;
+        case 'wildSelect':
+          soundFx.wildSelect(on);
+          break;
+        case 'actionDraw':
+          soundFx.actionDraw(on);
+          break;
+        case 'win':
+          soundFx.roundWin(on);
+          break;
+      }
+    }
+  }, []);
+
   const showBubbleSignal = useCallback(
-    (senderIndex: number, kind: PartnerSignalKind, text: string) => {
-      const id = Date.now() + Math.floor(Math.random() * 1000);
+    (senderIndex: number, kind: PartnerSignalKind, text: string, idOverride?: number) => {
+      const id = idOverride ?? Date.now() + Math.floor(Math.random() * 1000);
       setActiveSignals((prev) => ({
         ...prev,
         [senderIndex]: { id, senderIndex, kind, text },
@@ -163,8 +177,61 @@ export default function App() {
     []
   );
 
+  const handleRemoteSignal = useCallback(
+    (signal: PartnerSignalMessage) => {
+      playSoundCues(['click']);
+      showBubbleSignal(signal.senderIndex, signal.kind, signal.text, signal.id);
+    },
+    [playSoundCues, showBubbleSignal]
+  );
+
+  const multiplayer = useMultiplayerRoom({
+    onSounds: playSoundCues,
+    onPartnerSignal: handleRemoteSignal,
+  });
+
+  const isOnlineGame = Boolean(
+    multiplayer.roomLobby &&
+      multiplayer.roomLobby.status === 'IN_GAME' &&
+      multiplayer.roomGameState
+  );
+  const isOnlineHost = Boolean(
+    multiplayer.roomLobby &&
+      multiplayer.mySeatIndex !== null &&
+      multiplayer.roomLobby.hostSeatIndex === multiplayer.mySeatIndex
+  );
+
+  const displayState = isOnlineGame ? multiplayer.roomGameState! : gameState;
+
+  const effectiveSettings: LobbySettings = useMemo(() => {
+    if (!isOnlineGame || !multiplayer.roomLobby) return settings;
+    const rm = multiplayer.roomLobby.settings;
+    return {
+      ...settings,
+      gameMode: rm.gameMode,
+      playerCount: rm.playerCount,
+      allowStacking: rm.allowStacking,
+      targetScore: rm.targetScore,
+      gameSpeed: rm.gameSpeed,
+    };
+  }, [isOnlineGame, multiplayer.roomLobby, settings]);
+
+  const reducerOptions = useCallback(
+    () => ({
+      allowStacking: settingsRef.current.allowStacking,
+      targetScore: settingsRef.current.targetScore,
+      isRemoteRoom: false,
+    }),
+    []
+  );
+
   const handleSendPartnerSignal = useCallback(
     (kind: PartnerSignalKind) => {
+      if (isOnlineGame) {
+        multiplayer.sendGameAction({ type: 'signal', kind });
+        return;
+      }
+
       soundFx.click(settingsRef.current.soundEnabled);
       const signalDef = PARTNER_QUICK_SIGNALS.find((s) => s.kind === kind);
       if (!signalDef) return;
@@ -185,848 +252,14 @@ export default function App() {
         }, 550);
       }
     },
-    [gameState.viewingPlayerIndex, gameState.gameMode, gameState.players, showBubbleSignal]
-  );
-
-  const finalizeRoundWin = useCallback(
-    (
-      baseState: GameState,
-      players: PlayerState[],
-      drawPile: UnoCard[],
-      discardPile: UnoCard[],
-      activeColor: CardColor,
-      winnerIndex: number,
-      bannerText: string
-    ): GameState => {
-      const { updatedPlayers, summary } = buildRoundSummary(
-        players,
-        winnerIndex,
-        baseState.roundNumber,
-        baseState.gameMode,
-        baseState.activeSide
-      );
-      const target = settingsRef.current.targetScore;
-      const isMatchOver = target === 0 || updatedPlayers[winnerIndex].score >= target;
-      soundFx.roundWin(settingsRef.current.soundEnabled);
-
-      return {
-        ...baseState,
-        phase: isMatchOver ? 'MATCH_OVER' : 'ROUND_OVER',
-        players: updatedPlayers,
-        drawPile,
-        discardPile,
-        activeColor,
-        pendingDrawStack: null,
-        pendingWildCard: null,
-        pendingFlipWild: false,
-        pendingTargetCard: null,
-        pendingWild4BluffInfo: null,
-        drawnPlayableCard: null,
-        wild4Challenge: null,
-        roundSummary: summary,
-        banner: {
-          id: Date.now(),
-          text: bannerText,
-          accent: activeColor,
-        },
-        ariaAnnouncement: summary.winningTeam
-          ? `Team ${summary.winningTeam} wins round ${baseState.roundNumber} and earns ${summary.pointsEarned} points.`
-          : `${updatedPlayers[winnerIndex].name} wins round ${baseState.roundNumber} and earns ${summary.pointsEarned} points.`,
-      };
-    },
-    []
-  );
-
-  const applyCardPlay = useCallback(
-    (
-      prev: GameState,
-      playerIndex: number,
-      card: UnoCard,
-      chosenColor?: CardColor,
-      preCalledUno = false,
-      chosenTargetIndex?: number,
-      useFlexOverride?: boolean
-    ): GameState => {
-      const player = prev.players[playerIndex];
-      const side = prev.activeSide;
-      const face = getCardFace(card, side);
-      const isAllWild = prev.gameMode === 'all_wild';
-      const isFlex = prev.gameMode === 'flex';
-      const topDiscard = prev.discardPile[prev.discardPile.length - 1];
-      if (
-        !topDiscard ||
-        !canPlayCard(
-          card,
-          topDiscard,
-          prev.activeColor,
-          prev.pendingDrawStack,
-          side,
-          isFlex ? player.powerCardOn : false
-        )
-      ) {
-        return prev;
-      }
-
-      const soundOn = settingsRef.current.soundEnabled;
-      const allowStacking = settingsRef.current.allowStacking;
-      const matchingBeforePlay = getColorMatchingCards(player.hand, prev.activeColor, side);
-      const isChallengeableWildDraw =
-        !isAllWild &&
-        !isFlex &&
-        (face.value === 'wild4' ||
-          face.value === 'wild_draw2' ||
-          face.value === 'wild_draw_color');
-      const wasBluff = isChallengeableWildDraw && matchingBeforePlay.length > 0;
-
-      const newHand = player.hand.filter((c) => c.id !== card.id);
-      const nextDiscardPile = [...prev.discardPile, card];
-      let nextDrawPile = [...prev.drawPile];
-      const playerCount = prev.players.length;
-
-      const playersAfterRemove: PlayerState[] = prev.players.map((p, idx) => {
-        if (idx !== playerIndex) {
-          return { ...p, unoVulnerable: false };
-        }
-        if (newHand.length === 1) {
-          const isSafe = p.calledUno || preCalledUno;
-          if (preCalledUno && !p.calledUno) {
-            soundFx.unoCall(soundOn);
-          }
-          return {
-            ...p,
-            hand: newHand,
-            calledUno: isSafe,
-            unoVulnerable: !isSafe,
-          };
-        }
-        return {
-          ...p,
-          hand: newHand,
-          calledUno: false,
-          unoVulnerable: false,
-        };
-      });
-
-      // Player went out (0 cards left)
-      if (newHand.length === 0) {
-        let finalPlayers = playersAfterRemove;
-        let finalDiscard = nextDiscardPile;
-        const playedLabel = getCardLabel(card, side);
-        let winBanner = `${player.name} went out with ${playedLabel}!`;
-        const endColor: CardColor =
-          face.color === 'black' ? chosenColor ?? prev.activeColor : face.color;
-
-        if (
-          face.value === 'draw1' ||
-          face.value === 'draw2' ||
-          face.value === 'wild_draw2' ||
-          face.value === 'wild_targeted_draw2' ||
-          face.value === 'wild4' ||
-          face.value === 'draw5'
-        ) {
-          const addedDraw =
-            face.value === 'draw1'
-              ? 1
-              : face.value === 'draw2' ||
-                face.value === 'wild_draw2' ||
-                face.value === 'wild_targeted_draw2'
-              ? 2
-              : face.value === 'wild4'
-              ? 4
-              : 5;
-          const totalDraw = (prev.pendingDrawStack?.count ?? 0) + addedDraw;
-          const victimIdx =
-            chosenTargetIndex !== undefined && chosenTargetIndex !== playerIndex
-              ? chosenTargetIndex
-              : getNextPlayerIndex(playerIndex, prev.direction, playerCount, 1);
-          const drawRes = drawCardsFromPiles(nextDrawPile, finalDiscard, totalDraw);
-          nextDrawPile = drawRes.drawPile;
-          finalDiscard = drawRes.discardPile;
-          finalPlayers = playersAfterRemove.map((p, idx) =>
-            idx === victimIdx ? { ...p, hand: [...p.hand, ...drawRes.drawn] } : p
-          );
-          winBanner = `${player.name} went out with ${playedLabel}! ${finalPlayers[victimIdx].name} draws ${totalDraw} for scoring.`;
-        } else if (face.value === 'wild_draw_color') {
-          const victimIdx = getNextPlayerIndex(playerIndex, prev.direction, playerCount, 1);
-          const drawRes = drawUntilColor(nextDrawPile, finalDiscard, endColor, side);
-          nextDrawPile = drawRes.drawPile;
-          finalDiscard = drawRes.discardPile;
-          finalPlayers = playersAfterRemove.map((p, idx) =>
-            idx === victimIdx ? { ...p, hand: [...p.hand, ...drawRes.drawn] } : p
-          );
-          winBanner = `${player.name} went out with ${playedLabel}! ${finalPlayers[victimIdx].name} drew ${drawRes.drawn.length} cards until ${COLOR_LABELS[endColor]} for scoring.`;
-        }
-
-        return finalizeRoundWin(
-          prev,
-          finalPlayers,
-          nextDrawPile,
-          finalDiscard,
-          endColor,
-          playerIndex,
-          winBanner
-        );
-      }
-
-      // UNO Flex: if human plays a flexAction card while Power Card is Green ✓, ask Standard vs Flex
-      if (
-        isFlex &&
-        card.flexAction &&
-        player.powerCardOn &&
-        useFlexOverride === undefined &&
-        player.type === 'human'
-      ) {
-        soundFx.playCard(soundOn);
-        return {
-          ...prev,
-          phase: 'CHOOSING_FLEX',
-          players: playersAfterRemove,
-          drawPile: nextDrawPile,
-          discardPile: nextDiscardPile,
-          pendingFlexCard: card,
-          pendingFlexSourcePhase:
-            prev.phase === 'DRAWN_CARD_DECISION' ? 'DRAWN_CARD_DECISION' : 'PLAYING',
-          pendingFlexPrevCalledUno: player.calledUno,
-          drawnPlayableCard: null,
-          banner: {
-            id: Date.now(),
-            text: `${player.name} played ${getCardLabel(card, side)} — keep Green ✓ or activate Flex?`,
-            accent: prev.activeColor,
-          },
-          ariaAnnouncement: `${player.name} played ${getCardLabel(
-            card,
-            side
-          )}. Choose Standard effect or Activate Flex, or press Escape to cancel.`,
-        };
-      }
-
-      const flexColorOnlyUsed =
-        isFlex && isFlexColorOnlyMatch(card, topDiscard, prev.activeColor, side);
-      const usedFlex = isFlex && (Boolean(useFlexOverride) || flexColorOnlyUsed);
-
-      // UNO All Wild target picker for Targeted Draw Two & Forced Swap (human)
-      if (
-        isAllWild &&
-        (face.value === 'wild_targeted_draw2' || face.value === 'wild_forced_swap') &&
-        chosenTargetIndex === undefined
-      ) {
-        soundFx.playCard(soundOn);
-        return {
-          ...prev,
-          phase: 'CHOOSING_TARGET',
-          players: playersAfterRemove,
-          drawPile: nextDrawPile,
-          discardPile: nextDiscardPile,
-          pendingTargetCard: card,
-          pendingTargetSourcePhase:
-            prev.phase === 'DRAWN_CARD_DECISION' ? 'DRAWN_CARD_DECISION' : 'PLAYING',
-          pendingTargetPrevCalledUno: player.calledUno,
-          drawnPlayableCard: null,
-          banner: {
-            id: Date.now(),
-            text: `${player.name} played ${getCardLabel(card, side)} — choose a target player or cancel`,
-            accent: 'neutral',
-          },
-          ariaAnnouncement: `${player.name} played ${getCardLabel(
-            card,
-            side
-          )}. Choose a target player or press Escape to cancel.`,
-        };
-      }
-
-      // Human played Wild / Wild Draw in color-matching modes (including UNO Flex) -> prompt color picker
-      if (!isAllWild && face.color === 'black' && !chosenColor) {
-        soundFx.playCard(soundOn);
-        return {
-          ...prev,
-          phase: 'CHOOSING_COLOR',
-          players: playersAfterRemove,
-          drawPile: nextDrawPile,
-          discardPile: nextDiscardPile,
-          pendingWildCard: card,
-          pendingFlipWild: false,
-          pendingWildUseFlex: usedFlex,
-          pendingWildSourcePhase:
-            prev.phase === 'DRAWN_CARD_DECISION' ? 'DRAWN_CARD_DECISION' : 'PLAYING',
-          pendingWildPrevCalledUno: player.calledUno,
-          pendingWild4BluffInfo: isChallengeableWildDraw
-            ? {
-                previousActiveColor: prev.activeColor,
-                wasBluff,
-                matchingCardsHeld: matchingBeforePlay,
-              }
-            : null,
-          drawnPlayableCard: null,
-          banner: {
-            id: Date.now(),
-            text: `${player.name} played ${getCardLabel(card, side)} — pick a color or cancel`,
-            accent: 'neutral',
-          },
-          ariaAnnouncement: `${player.name} played ${getCardLabel(
-            card,
-            side
-          )}. Choose the new active color or press Escape to cancel.`,
-        };
-      }
-
-      let nextColor: CardColor =
-        isAllWild ? prev.activeColor : face.color === 'black' ? chosenColor! : face.color;
-
-      // UNO Flex: if human chose Flex Wild Target +2 or Flex Wild Draw Four (with color already chosen), prompt target
-      if (
-        isFlex &&
-        usedFlex &&
-        (face.value === 'wild_targeted_draw2' || face.value === 'wild4') &&
-        chosenTargetIndex === undefined
-      ) {
-        soundFx.playCard(soundOn);
-        return {
-          ...prev,
-          phase: 'CHOOSING_TARGET',
-          players: playersAfterRemove,
-          drawPile: nextDrawPile,
-          discardPile: nextDiscardPile,
-          activeColor: nextColor,
-          pendingTargetCard: card,
-          pendingTargetUseFlex: true,
-          pendingTargetColor: nextColor,
-          pendingTargetSourcePhase:
-            prev.phase === 'DRAWN_CARD_DECISION' ? 'DRAWN_CARD_DECISION' : 'PLAYING',
-          pendingTargetPrevCalledUno: player.calledUno,
-          drawnPlayableCard: null,
-          banner: {
-            id: Date.now(),
-            text: `${player.name} flexed ${getCardLabel(card, side)} (${COLOR_LABELS[nextColor]}) — pick any target player`,
-            accent: nextColor,
-          },
-          ariaAnnouncement: `Choose a target player for ${getCardLabel(card, side)} or press Escape to cancel.`,
-        };
-      }
-
-      let nextSide = side;
-      let nextDirection = prev.direction;
-      let nextPlayerIndex = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 1);
-      let finalPlayers = playersAfterRemove;
-      let finalDiscard = nextDiscardPile;
-      let bannerText = `${player.name} played ${getCardLabel(card, side)}`;
-      let targetPhase: GamePhase = 'PLAYING';
-      let nextChallenge = null as GameState['wild4Challenge'];
-      let nextDrawStack = prev.pendingDrawStack;
-
-      // Apply Power Card flip for UNO Flex (usedFlex consumes Green ✓ -> Red ✘; powerFlip toggles; wild_all_flip flips all)
-      let powerFlippedNote = '';
-      if (isFlex) {
-        if (face.value === 'wild_all_flip') {
-          finalPlayers = finalPlayers.map((p) => ({ ...p, powerCardOn: !p.powerCardOn }));
-          powerFlippedNote = ' · All Power Cards flipped!';
-        } else if (usedFlex) {
-          finalPlayers = finalPlayers.map((p, idx) =>
-            idx === playerIndex ? { ...p, powerCardOn: false } : p
-          );
-          powerFlippedNote = flexColorOnlyUsed
-            ? ` · Flexed color (resumes ${COLOR_LABELS[nextColor]})`
-            : ' · Power Card → Red ✘';
-        } else if (card.powerFlip) {
-          finalPlayers = finalPlayers.map((p, idx) =>
-            idx === playerIndex ? { ...p, powerCardOn: !p.powerCardOn } : p
-          );
-          const nowOn = finalPlayers[playerIndex].powerCardOn;
-          powerFlippedNote = ` · Power Card → ${nowOn ? 'Green ✓' : 'Red ✘'}`;
-        }
-      }
-
-      if (face.value === 'skip' || face.value === 'wild_skip') {
-        soundFx.actionSkip(soundOn);
-        nextDrawStack = null;
-        if (isFlex && usedFlex) {
-          nextPlayerIndex = playerIndex;
-          bannerText = `${player.name} used Flex Skip — skips everyone and plays again!`;
-        } else {
-          const skippedIdx = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 1);
-          nextPlayerIndex = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 2);
-          bannerText = `${player.name} played ${getCardLabel(card, side)} — ${
-            finalPlayers[skippedIdx].name
-          } is skipped`;
-        }
-      } else if (face.value === 'wild_skip2') {
-        soundFx.actionSkip(soundOn);
-        nextDrawStack = null;
-        const skipped1 = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 1);
-        const skipped2 = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 2);
-        if (playerCount <= 3) {
-          nextPlayerIndex = playerIndex;
-          bannerText =
-            playerCount === 2
-              ? `${player.name} played Wild Skip Two — ${finalPlayers[skipped1].name} skipped, plays again!`
-              : `${player.name} played Wild Skip Two — ${finalPlayers[skipped1].name} & ${finalPlayers[skipped2].name} skipped, plays again!`;
-        } else {
-          nextPlayerIndex = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 3);
-          bannerText = `${player.name} played Wild Skip Two — ${finalPlayers[skipped1].name} & ${finalPlayers[skipped2].name} are skipped`;
-        }
-      } else if (face.value === 'skip_all') {
-        soundFx.actionSkip(soundOn);
-        nextDrawStack = null;
-        nextPlayerIndex = playerIndex;
-        bannerText = `${player.name} played Skip Everyone — takes another turn!`;
-      } else if (face.value === 'reverse' || face.value === 'wild_reverse') {
-        soundFx.actionReverse(soundOn);
-        nextDrawStack = null;
-        nextDirection = prev.direction === 1 ? -1 : 1;
-        if (isFlex && usedFlex) {
-          const skippedIdx = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 1);
-          nextPlayerIndex =
-            playerCount === 2
-              ? playerIndex
-              : getNextPlayerIndex(playerIndex, nextDirection, playerCount, 2);
-          bannerText = `${player.name} used Flex Reverse — direction reversed & ${finalPlayers[skippedIdx].name} skipped`;
-        } else if (playerCount === 2) {
-          nextPlayerIndex = playerIndex;
-          bannerText = `${player.name} played ${getCardLabel(
-            card,
-            side
-          )} (acts as Skip in 2-player) — plays again`;
-        } else {
-          nextPlayerIndex = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 1);
-          bannerText = `${player.name} reversed play direction`;
-        }
-      } else if (face.value === 'wild_targeted_draw2') {
-        soundFx.actionDraw(soundOn);
-        nextDrawStack = null;
-        const targetIdx =
-          isFlex && !usedFlex
-            ? getNextPlayerIndex(playerIndex, nextDirection, playerCount, 1)
-            : chosenTargetIndex !== undefined && chosenTargetIndex !== playerIndex
-            ? chosenTargetIndex
-            : getNextPlayerIndex(playerIndex, nextDirection, playerCount, 1);
-        const drawRes = drawCardsFromPiles(nextDrawPile, finalDiscard, 2);
-        nextDrawPile = drawRes.drawPile;
-        finalDiscard = drawRes.discardPile;
-        finalPlayers = finalPlayers.map((p, idx) =>
-          idx === targetIdx
-            ? {
-                ...p,
-                hand: sortHand([...p.hand, ...drawRes.drawn], nextSide),
-                calledUno: false,
-                unoVulnerable: false,
-              }
-            : p
-        );
-        if (isFlex && !usedFlex) {
-          nextPlayerIndex = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 2);
-          bannerText = `${player.name} played Wild Target +2 (${COLOR_LABELS[nextColor]}) — ${finalPlayers[targetIdx].name} draws 2 and loses turn`;
-        } else {
-          nextPlayerIndex = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 1);
-          bannerText = isFlex
-            ? `${player.name} flexed Target +2 (${COLOR_LABELS[nextColor]}) — ${finalPlayers[targetIdx].name} draws 2!`
-            : `${player.name} hit ${finalPlayers[targetIdx].name} with Targeted +2 (turn continues normally)`;
-        }
-      } else if (face.value === 'wild_all_flip') {
-        soundFx.flipSide(soundOn, false);
-        nextDrawStack = null;
-        nextPlayerIndex = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 1);
-        bannerText = `${player.name} played Wild All Flip — active color is ${COLOR_LABELS[nextColor]}`;
-      } else if (face.value === 'wild_all_draw') {
-        nextDrawStack = null;
-        if (usedFlex) {
-          soundFx.actionDraw(soundOn);
-          for (let idx = 0; idx < finalPlayers.length; idx += 1) {
-            if (idx === playerIndex) continue;
-            const res = drawCardsFromPiles(nextDrawPile, finalDiscard, 2);
-            nextDrawPile = res.drawPile;
-            finalDiscard = res.discardPile;
-            finalPlayers = finalPlayers.map((p, pIdx) =>
-              pIdx === idx
-                ? {
-                    ...p,
-                    hand: sortHand([...p.hand, ...res.drawn], nextSide),
-                    calledUno: false,
-                    unoVulnerable: false,
-                  }
-                : p
-            );
-          }
-          nextPlayerIndex = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 1);
-          bannerText = `${player.name} used Flex Wild All Draw (${COLOR_LABELS[nextColor]}) — every other player draws 2!`;
-        } else {
-          soundFx.playCard(soundOn);
-          nextPlayerIndex = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 1);
-          bannerText = `${player.name} played Wild All Draw (${COLOR_LABELS[nextColor]})`;
-        }
-      } else if (face.value === 'wild_forced_swap') {
-        soundFx.flipSide(soundOn, true);
-        nextDrawStack = null;
-        const targetIdx =
-          chosenTargetIndex !== undefined && chosenTargetIndex !== playerIndex
-            ? chosenTargetIndex
-            : getNextPlayerIndex(playerIndex, nextDirection, playerCount, 1);
-        const myPostPlayHand = sortHand(finalPlayers[playerIndex].hand, nextSide);
-        const targetHand = sortHand(finalPlayers[targetIdx].hand, nextSide);
-
-        finalPlayers = finalPlayers.map((p, idx) => {
-          if (idx === playerIndex) {
-            const safeUno = targetHand.length === 1 && (player.calledUno || preCalledUno);
-            if (targetHand.length === 1 && preCalledUno && !player.calledUno) {
-              soundFx.unoCall(soundOn);
-            }
-            return {
-              ...p,
-              hand: targetHand,
-              calledUno: safeUno,
-              unoVulnerable: targetHand.length === 1 && !safeUno,
-            };
-          }
-          if (idx === targetIdx) {
-            return {
-              ...p,
-              hand: myPostPlayHand,
-              calledUno: false,
-              unoVulnerable: myPostPlayHand.length === 1,
-            };
-          }
-          return p;
-        });
-
-        nextPlayerIndex = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 1);
-        bannerText = `${player.name} forced a hand swap with ${finalPlayers[targetIdx].name}!`;
-      } else if (face.value === 'flip') {
-        nextSide = getOppositeSide(side);
-        soundFx.flipSide(soundOn, nextSide === 'dark');
-        nextDrawStack = null;
-        nextDrawPile = [...nextDrawPile].reverse();
-        finalPlayers = finalPlayers.map((p) => ({
-          ...p,
-          hand: sortHand(p.hand, nextSide),
-        }));
-
-        const flippedTopFace = getCardFace(card, nextSide);
-        const sideLabel = nextSide === 'dark' ? 'Dark Side' : 'Light Side';
-
-        if (flippedTopFace.color === 'black') {
-          if (player.type === 'human') {
-            return {
-              ...prev,
-              phase: 'CHOOSING_COLOR',
-              activeSide: nextSide,
-              players: finalPlayers,
-              drawPile: nextDrawPile,
-              discardPile: finalDiscard,
-              currentPlayerIndex: playerIndex,
-              viewingPlayerIndex: playerIndex,
-              pendingDrawStack: null,
-              pendingWildCard: null,
-              pendingFlipWild: true,
-              pendingTargetCard: null,
-              pendingWild4BluffInfo: null,
-              drawnPlayableCard: null,
-              wild4Challenge: null,
-              banner: {
-                id: Date.now(),
-                text: `${player.name} flipped to the ${sideLabel} onto a Wild — pick the new color`,
-                accent: 'neutral',
-              },
-              ariaAnnouncement: `Flipped to the ${sideLabel} onto a Wild card. Choose the new active color.`,
-            };
-          }
-          nextColor = pickBestColorForHand(finalPlayers[playerIndex].hand, nextSide);
-        } else {
-          nextColor = flippedTopFace.color;
-        }
-
-        nextPlayerIndex = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 1);
-        bannerText = `${player.name} flipped the deck to the ${sideLabel}! Active color: ${COLOR_LABELS[nextColor]}`;
-      } else if (face.value === 'draw1') {
-        soundFx.actionDraw(soundOn);
-        if (allowStacking) {
-          const stackedCount = (prev.pendingDrawStack?.count ?? 0) + 1;
-          nextDrawStack = { count: stackedCount, cardType: 'draw1' };
-          nextPlayerIndex = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 1);
-          bannerText = `${player.name} stacked Draw One (Total +${stackedCount}) — ${finalPlayers[nextPlayerIndex].name} may stack or take ${stackedCount}`;
-        } else {
-          nextDrawStack = null;
-          const victimIdx = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 1);
-          const drawRes = drawCardsFromPiles(nextDrawPile, finalDiscard, 1);
-          nextDrawPile = drawRes.drawPile;
-          finalDiscard = drawRes.discardPile;
-          finalPlayers = finalPlayers.map((p, idx) =>
-            idx === victimIdx
-              ? {
-                  ...p,
-                  hand: sortHand([...p.hand, ...drawRes.drawn], nextSide),
-                  calledUno: false,
-                  unoVulnerable: false,
-                }
-              : p
-          );
-          nextPlayerIndex = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 2);
-          bannerText = `${player.name} played Draw One — ${finalPlayers[victimIdx].name} draws 1 and loses turn`;
-        }
-      } else if (face.value === 'draw2') {
-        soundFx.actionDraw(soundOn);
-        if (isFlex && usedFlex) {
-          nextDrawStack = null;
-          for (let idx = 0; idx < finalPlayers.length; idx += 1) {
-            if (idx === playerIndex) continue;
-            const drawRes = drawCardsFromPiles(nextDrawPile, finalDiscard, 1);
-            nextDrawPile = drawRes.drawPile;
-            finalDiscard = drawRes.discardPile;
-            finalPlayers = finalPlayers.map((p, pIdx) =>
-              pIdx === idx
-                ? {
-                    ...p,
-                    hand: sortHand([...p.hand, ...drawRes.drawn], nextSide),
-                    calledUno: false,
-                    unoVulnerable: false,
-                  }
-                : p
-            );
-          }
-          nextPlayerIndex = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 1);
-          bannerText = `${player.name} used Flex Draw Two — every other player draws 1 card!`;
-        } else if (!isFlex && allowStacking) {
-          const stackedCount = (prev.pendingDrawStack?.count ?? 0) + 2;
-          nextDrawStack = { count: stackedCount, cardType: 'draw2' };
-          nextPlayerIndex = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 1);
-          bannerText = `${player.name} stacked +2 (Total +${stackedCount}) — ${finalPlayers[nextPlayerIndex].name} may stack or take ${stackedCount}`;
-        } else {
-          nextDrawStack = null;
-          const victimIdx = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 1);
-          const drawRes = drawCardsFromPiles(nextDrawPile, finalDiscard, 2);
-          nextDrawPile = drawRes.drawPile;
-          finalDiscard = drawRes.discardPile;
-          finalPlayers = finalPlayers.map((p, idx) =>
-            idx === victimIdx
-              ? {
-                  ...p,
-                  hand: sortHand([...p.hand, ...drawRes.drawn], nextSide),
-                  calledUno: false,
-                  unoVulnerable: false,
-                }
-              : p
-          );
-          nextPlayerIndex = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 2);
-          bannerText = `${player.name} played +2 — ${finalPlayers[victimIdx].name} draws 2 and loses turn`;
-        }
-      } else if (face.value === 'draw5') {
-        soundFx.actionDraw(soundOn);
-        if (allowStacking) {
-          const stackedCount = (prev.pendingDrawStack?.count ?? 0) + 5;
-          nextDrawStack = { count: stackedCount, cardType: 'draw5' };
-          nextPlayerIndex = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 1);
-          bannerText = `${player.name} stacked Draw Five (Total +${stackedCount}) — ${finalPlayers[nextPlayerIndex].name} may stack +5 or take ${stackedCount}`;
-        } else {
-          nextDrawStack = null;
-          const victimIdx = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 1);
-          const drawRes = drawCardsFromPiles(nextDrawPile, finalDiscard, 5);
-          nextDrawPile = drawRes.drawPile;
-          finalDiscard = drawRes.discardPile;
-          finalPlayers = finalPlayers.map((p, idx) =>
-            idx === victimIdx
-              ? {
-                  ...p,
-                  hand: sortHand([...p.hand, ...drawRes.drawn], nextSide),
-                  calledUno: false,
-                  unoVulnerable: false,
-                }
-              : p
-          );
-          nextPlayerIndex = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 2);
-          bannerText = `${player.name} played Draw Five — ${finalPlayers[victimIdx].name} draws 5 and loses turn`;
-        }
-      } else if (face.value === 'wild') {
-        soundFx.playCard(soundOn);
-        nextDrawStack = null;
-        bannerText = isAllWild
-          ? `${player.name} played Wild`
-          : `${player.name} played Wild — active color is ${COLOR_LABELS[nextColor]}`;
-      } else if (face.value === 'wild_draw2') {
-        soundFx.actionDraw(soundOn);
-        const victimIdx = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 1);
-        if (allowStacking) {
-          nextPlayerIndex = victimIdx;
-          const stackedCount = (prev.pendingDrawStack?.count ?? 0) + 2;
-          nextDrawStack = { count: stackedCount, cardType: 'wild_draw2' };
-          targetPhase = 'PLAYING';
-          bannerText = isAllWild
-            ? `${player.name} stacked Wild +2 (Total +${stackedCount}) — ${finalPlayers[victimIdx].name} may stack or take ${stackedCount}`
-            : `${player.name} stacked Wild Draw Two (${COLOR_LABELS[nextColor]}, Total +${stackedCount}) — ${finalPlayers[victimIdx].name} may stack or take ${stackedCount}`;
-        } else if (isAllWild) {
-          nextDrawStack = null;
-          const drawRes = drawCardsFromPiles(nextDrawPile, finalDiscard, 2);
-          nextDrawPile = drawRes.drawPile;
-          finalDiscard = drawRes.discardPile;
-          finalPlayers = finalPlayers.map((p, idx) =>
-            idx === victimIdx
-              ? {
-                  ...p,
-                  hand: sortHand([...p.hand, ...drawRes.drawn], nextSide),
-                  calledUno: false,
-                  unoVulnerable: false,
-                }
-              : p
-          );
-          nextPlayerIndex = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 2);
-          bannerText = `${player.name} played Wild Draw Two — ${finalPlayers[victimIdx].name} draws 2 and loses turn`;
-        } else {
-          nextPlayerIndex = victimIdx;
-          nextDrawStack = null;
-          targetPhase = 'WILD4_CHALLENGE';
-          nextChallenge = {
-            offenderIndex: playerIndex,
-            victimIndex: victimIdx,
-            previousActiveColor: prev.activeColor,
-            chosenColor: nextColor,
-            cardValue: 'wild_draw2',
-            wasBluff,
-            matchingCardsHeld: matchingBeforePlay,
-          };
-          bannerText = `${player.name} played Wild Draw Two (${COLOR_LABELS[nextColor]}) — ${finalPlayers[victimIdx].name} may accept or challenge`;
-        }
-      } else if (face.value === 'wild4') {
-        soundFx.actionDraw(soundOn);
-        const defaultVictimIdx = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 1);
-        if (isFlex) {
-          nextDrawStack = null;
-          const targetIdx =
-            usedFlex && chosenTargetIndex !== undefined && chosenTargetIndex !== playerIndex
-              ? chosenTargetIndex
-              : defaultVictimIdx;
-          const drawRes = drawCardsFromPiles(nextDrawPile, finalDiscard, 4);
-          nextDrawPile = drawRes.drawPile;
-          finalDiscard = drawRes.discardPile;
-          finalPlayers = finalPlayers.map((p, idx) =>
-            idx === targetIdx
-              ? {
-                  ...p,
-                  hand: sortHand([...p.hand, ...drawRes.drawn], nextSide),
-                  calledUno: false,
-                  unoVulnerable: false,
-                }
-              : p
-          );
-          nextPlayerIndex = usedFlex
-            ? getNextPlayerIndex(playerIndex, nextDirection, playerCount, 1)
-            : getNextPlayerIndex(playerIndex, nextDirection, playerCount, 2);
-          bannerText = usedFlex
-            ? `${player.name} used Flex Wild +4 (${COLOR_LABELS[nextColor]}) — ${finalPlayers[targetIdx].name} draws 4!`
-            : `${player.name} played Wild +4 (${COLOR_LABELS[nextColor]}) — ${finalPlayers[targetIdx].name} draws 4 and loses turn`;
-        } else if (allowStacking) {
-          nextPlayerIndex = defaultVictimIdx;
-          const stackedCount = (prev.pendingDrawStack?.count ?? 0) + 4;
-          nextDrawStack = { count: stackedCount, cardType: 'wild4' };
-          targetPhase = 'PLAYING';
-          bannerText = isAllWild
-            ? `${player.name} stacked Wild +4 (Total +${stackedCount}) — ${finalPlayers[defaultVictimIdx].name} may stack +4 or take ${stackedCount}`
-            : `${player.name} stacked Wild +4 (${COLOR_LABELS[nextColor]}, Total +${stackedCount}) — ${finalPlayers[defaultVictimIdx].name} may stack +4 or take ${stackedCount}`;
-        } else if (isAllWild) {
-          nextDrawStack = null;
-          const drawRes = drawCardsFromPiles(nextDrawPile, finalDiscard, 4);
-          nextDrawPile = drawRes.drawPile;
-          finalDiscard = drawRes.discardPile;
-          finalPlayers = finalPlayers.map((p, idx) =>
-            idx === defaultVictimIdx
-              ? {
-                  ...p,
-                  hand: sortHand([...p.hand, ...drawRes.drawn], nextSide),
-                  calledUno: false,
-                  unoVulnerable: false,
-                }
-              : p
-          );
-          nextPlayerIndex = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 2);
-          bannerText = `${player.name} played Wild Draw Four — ${finalPlayers[defaultVictimIdx].name} draws 4 and loses turn`;
-        } else {
-          nextPlayerIndex = defaultVictimIdx;
-          nextDrawStack = null;
-          targetPhase = 'WILD4_CHALLENGE';
-          nextChallenge = {
-            offenderIndex: playerIndex,
-            victimIndex: defaultVictimIdx,
-            previousActiveColor: prev.activeColor,
-            chosenColor: nextColor,
-            cardValue: 'wild4',
-            wasBluff,
-            matchingCardsHeld: matchingBeforePlay,
-          };
-          bannerText = `${player.name} played Wild +4 (${COLOR_LABELS[nextColor]}) — ${finalPlayers[defaultVictimIdx].name} may accept or challenge`;
-        }
-      } else if (face.value === 'wild_draw_color') {
-        soundFx.actionDraw(soundOn);
-        const victimIdx = getNextPlayerIndex(playerIndex, nextDirection, playerCount, 1);
-        nextPlayerIndex = victimIdx;
-        nextDrawStack = null;
-        targetPhase = 'WILD4_CHALLENGE';
-        nextChallenge = {
-          offenderIndex: playerIndex,
-          victimIndex: victimIdx,
-          previousActiveColor: prev.activeColor,
-          chosenColor: nextColor,
-          cardValue: 'wild_draw_color',
-          wasBluff,
-          matchingCardsHeld: matchingBeforePlay,
-        };
-        bannerText = `${player.name} played Wild Draw Color (${COLOR_LABELS[nextColor]}) — ${finalPlayers[victimIdx].name} may draw until ${COLOR_LABELS[nextColor]} or challenge`;
-      } else {
-        soundFx.playCard(soundOn);
-        nextDrawStack = null;
-      }
-
-      if (isFlex) {
-        const resetRes = applyPowerCardAllRedReset(finalPlayers);
-        finalPlayers = resetRes.players;
-        if (powerFlippedNote) {
-          bannerText += powerFlippedNote;
-        }
-        if (resetRes.didReset) {
-          bannerText += ' · All Red! Power Cards reset to Green ✓';
-        }
-      }
-
-      if (
-        finalPlayers[playerIndex].hand.length === 1 &&
-        finalPlayers[playerIndex].calledUno
-      ) {
-        bannerText += ` · ${player.name} called UNO!`;
-      }
-
-      const transition = transitionToTurn(
-        finalPlayers,
-        prev.viewingPlayerIndex,
-        nextPlayerIndex,
-        targetPhase
-      );
-
-      return {
-        ...prev,
-        phase: transition.phase,
-        activeSide: nextSide,
-        nextPhaseAfterPass: transition.nextPhaseAfterPass,
-        viewingPlayerIndex: transition.viewingPlayerIndex,
-        players: finalPlayers,
-        drawPile: nextDrawPile,
-        discardPile: finalDiscard,
-        activeColor: nextColor,
-        direction: nextDirection,
-        currentPlayerIndex: nextPlayerIndex,
-        pendingDrawStack: nextDrawStack,
-        pendingWildCard: null,
-        pendingFlipWild: false,
-        pendingWildUseFlex: false,
-        pendingTargetCard: null,
-        pendingTargetUseFlex: false,
-        pendingTargetColor: undefined,
-        pendingFlexCard: null,
-        pendingWild4BluffInfo: null,
-        drawnPlayableCard: null,
-        wild4Challenge: nextChallenge,
-        banner: {
-          id: Date.now(),
-          text: bannerText,
-          accent: isAllWild ? 'neutral' : nextColor,
-        },
-        ariaAnnouncement: `${bannerText}. ${finalPlayers[nextPlayerIndex].name}'s turn.`,
-      };
-    },
-    [finalizeRoundWin]
+    [
+      isOnlineGame,
+      multiplayer,
+      gameState.viewingPlayerIndex,
+      gameState.gameMode,
+      gameState.players,
+      showBubbleSignal,
+    ]
   );
 
   const handleStartGame = useCallback(() => {
@@ -1034,10 +267,14 @@ export default function App() {
     setFocusedCardIndex(0);
     setActiveSignals({});
     pendingBotSignalsRef.current = {};
-    setGameState(startNewRound(settingsRef.current, undefined, 1, 0));
+    setGameState(startNewRound(settingsRef.current, undefined, 1, 0, false));
   }, []);
 
   const handleNextRound = useCallback(() => {
+    if (isOnlineGame) {
+      multiplayer.nextRound();
+      return;
+    }
     soundFx.click(settingsRef.current.soundEnabled);
     setFocusedCardIndex(0);
     setActiveSignals({});
@@ -1047,984 +284,259 @@ export default function App() {
         settingsRef.current,
         prev.players,
         prev.roundNumber + 1,
-        prev.dealerIndex + 1
+        prev.dealerIndex + 1,
+        false
       )
     );
-  }, []);
+  }, [isOnlineGame, multiplayer]);
 
   const handleNewMatch = useCallback(() => {
+    if (isOnlineGame) {
+      multiplayer.newMatch();
+      return;
+    }
     soundFx.click(settingsRef.current.soundEnabled);
     setFocusedCardIndex(0);
     setActiveSignals({});
     pendingBotSignalsRef.current = {};
-    setGameState(startNewRound(settingsRef.current, undefined, 1, 0));
-  }, []);
+    setGameState(startNewRound(settingsRef.current, undefined, 1, 0, false));
+  }, [isOnlineGame, multiplayer]);
 
   const handleExitToLobby = useCallback(() => {
     soundFx.click(settingsRef.current.soundEnabled);
     setActiveSignals({});
     pendingBotSignalsRef.current = {};
+    if (isOnlineGame) {
+      if (isOnlineHost) {
+        multiplayer.returnToLobby();
+      } else {
+        multiplayer.leaveRoom();
+      }
+      return;
+    }
     setGameState(createIdleLobbyState());
-  }, []);
+  }, [isOnlineGame, isOnlineHost, multiplayer]);
 
   const handleHumanPlayCard = useCallback(
     (card: UnoCard) => {
+      if (isOnlineGame) {
+        multiplayer.sendGameAction({ type: 'play_card', cardId: card.id });
+        return;
+      }
       setGameState((prev) => {
         if (prev.phase !== 'PLAYING') return prev;
         if (prev.currentPlayerIndex !== prev.viewingPlayerIndex) return prev;
         if (prev.players[prev.currentPlayerIndex]?.type !== 'human') return prev;
-        return applyCardPlay(prev, prev.currentPlayerIndex, card);
+        const res = applyCardPlayReducer(
+          prev,
+          prev.currentPlayerIndex,
+          card,
+          reducerOptions()
+        );
+        playSoundCues(res.sounds);
+        return res.state;
       });
     },
-    [applyCardPlay]
+    [isOnlineGame, multiplayer, playSoundCues, reducerOptions]
   );
 
   const handleCancelFlexChoice = useCallback(() => {
-    soundFx.click(settingsRef.current.soundEnabled);
+    if (isOnlineGame) {
+      multiplayer.sendGameAction({ type: 'cancel_flex' });
+      return;
+    }
     setGameState((prev) => {
-      if (prev.phase !== 'CHOOSING_FLEX' || !prev.pendingFlexCard) {
-        return prev;
-      }
-      const returnedCard = prev.pendingFlexCard;
-      const sourcePhase = prev.pendingFlexSourcePhase ?? 'PLAYING';
-      const restoredCalledUno = prev.pendingFlexPrevCalledUno ?? false;
-
-      const updatedDiscard = prev.discardPile.filter((c) => c.id !== returnedCard.id);
-      const updatedPlayers = prev.players.map((p, idx) =>
-        idx === prev.currentPlayerIndex
-          ? {
-              ...p,
-              hand: sortHand([...p.hand, returnedCard], prev.activeSide),
-              calledUno: restoredCalledUno,
-              unoVulnerable: false,
-            }
-          : p
-      );
-
-      const text = `Cancelled ${getCardLabel(returnedCard, prev.activeSide)} — returned to hand`;
-      return {
-        ...prev,
-        phase: sourcePhase,
-        players: updatedPlayers,
-        discardPile: updatedDiscard,
-        pendingFlexCard: null,
-        pendingFlexSourcePhase: undefined,
-        pendingFlexPrevCalledUno: undefined,
-        drawnPlayableCard: sourcePhase === 'DRAWN_CARD_DECISION' ? returnedCard : null,
-        banner: { id: Date.now(), text, accent: prev.activeColor },
-        ariaAnnouncement: text,
-      };
+      const res = cancelFlexChoiceReducer(prev, prev.currentPlayerIndex);
+      playSoundCues(res.sounds);
+      return res.state;
     });
-  }, []);
+  }, [isOnlineGame, multiplayer, playSoundCues]);
 
   const handleFlexChoice = useCallback(
     (useFlex: boolean) => {
-      soundFx.click(settingsRef.current.soundEnabled);
+      if (isOnlineGame) {
+        multiplayer.sendGameAction({ type: 'flex_choice', useFlex });
+        return;
+      }
       setGameState((prev) => {
-        if (prev.phase !== 'CHOOSING_FLEX' || !prev.pendingFlexCard) {
-          return prev;
-        }
-        const playerIdx = prev.currentPlayerIndex;
-        const card = prev.pendingFlexCard;
-        const sourcePhase = prev.pendingFlexSourcePhase ?? 'PLAYING';
-        const updatedDiscard = prev.discardPile.filter((c) => c.id !== card.id);
-        const restoredPlayers = prev.players.map((p, idx) =>
-          idx === playerIdx
-            ? {
-                ...p,
-                hand: [...p.hand, card],
-                calledUno: prev.pendingFlexPrevCalledUno ?? p.calledUno,
-              }
-            : p
+        const res = flexChoiceReducer(
+          prev,
+          prev.currentPlayerIndex,
+          useFlex,
+          reducerOptions()
         );
-        const restoredState: GameState = {
-          ...prev,
-          phase: sourcePhase,
-          players: restoredPlayers,
-          discardPile: updatedDiscard,
-          pendingFlexCard: null,
-          pendingFlexSourcePhase: undefined,
-          pendingFlexPrevCalledUno: undefined,
-        };
-        return applyCardPlay(restoredState, playerIdx, card, undefined, false, undefined, useFlex);
+        playSoundCues(res.sounds);
+        return res.state;
       });
     },
-    [applyCardPlay]
+    [isOnlineGame, multiplayer, playSoundCues, reducerOptions]
   );
 
   const handleCancelWildPlay = useCallback(() => {
-    soundFx.click(settingsRef.current.soundEnabled);
+    if (isOnlineGame) {
+      multiplayer.sendGameAction({ type: 'cancel_wild' });
+      return;
+    }
     setGameState((prev) => {
-      if (prev.phase !== 'CHOOSING_COLOR' || !prev.pendingWildCard || prev.pendingFlipWild) {
-        return prev;
-      }
-      const returnedCard = prev.pendingWildCard;
-      const sourcePhase = prev.pendingWildSourcePhase ?? 'PLAYING';
-      const restoredCalledUno = prev.pendingWildPrevCalledUno ?? false;
-
-      const updatedDiscard = prev.discardPile.filter((c) => c.id !== returnedCard.id);
-      const updatedPlayers = prev.players.map((p, idx) =>
-        idx === prev.currentPlayerIndex
-          ? {
-              ...p,
-              hand: sortHand([...p.hand, returnedCard], prev.activeSide),
-              calledUno: restoredCalledUno,
-              unoVulnerable: false,
-            }
-          : p
-      );
-
-      const text = `Cancelled ${getCardLabel(returnedCard, prev.activeSide)} — returned to hand`;
-      return {
-        ...prev,
-        phase: sourcePhase,
-        players: updatedPlayers,
-        discardPile: updatedDiscard,
-        pendingWildCard: null,
-        pendingFlipWild: false,
-        pendingWildUseFlex: false,
-        pendingWildSourcePhase: undefined,
-        pendingWildPrevCalledUno: undefined,
-        pendingWild4BluffInfo: null,
-        drawnPlayableCard: sourcePhase === 'DRAWN_CARD_DECISION' ? returnedCard : null,
-        banner: { id: Date.now(), text, accent: prev.activeColor },
-        ariaAnnouncement: text,
-      };
+      const res = cancelWildPlayReducer(prev, prev.currentPlayerIndex);
+      playSoundCues(res.sounds);
+      return res.state;
     });
-  }, []);
+  }, [isOnlineGame, multiplayer, playSoundCues]);
 
   const handleCancelTargetPlay = useCallback(() => {
-    soundFx.click(settingsRef.current.soundEnabled);
+    if (isOnlineGame) {
+      multiplayer.sendGameAction({ type: 'cancel_target' });
+      return;
+    }
     setGameState((prev) => {
-      if (prev.phase !== 'CHOOSING_TARGET' || !prev.pendingTargetCard) {
-        return prev;
-      }
-      const returnedCard = prev.pendingTargetCard;
-      const sourcePhase = prev.pendingTargetSourcePhase ?? 'PLAYING';
-      const restoredCalledUno = prev.pendingTargetPrevCalledUno ?? false;
-
-      const updatedDiscard = prev.discardPile.filter((c) => c.id !== returnedCard.id);
-      const updatedPlayers = prev.players.map((p, idx) =>
-        idx === prev.currentPlayerIndex
-          ? {
-              ...p,
-              hand: sortHand([...p.hand, returnedCard], prev.activeSide),
-              calledUno: restoredCalledUno,
-              unoVulnerable: false,
-            }
-          : p
-      );
-
-      const text = `Cancelled ${getCardLabel(returnedCard, prev.activeSide)} — returned to hand`;
-      return {
-        ...prev,
-        phase: sourcePhase,
-        players: updatedPlayers,
-        discardPile: updatedDiscard,
-        pendingTargetCard: null,
-        pendingTargetUseFlex: false,
-        pendingTargetColor: undefined,
-        pendingTargetSourcePhase: undefined,
-        pendingTargetPrevCalledUno: undefined,
-        drawnPlayableCard: sourcePhase === 'DRAWN_CARD_DECISION' ? returnedCard : null,
-        banner: { id: Date.now(), text, accent: 'neutral' },
-        ariaAnnouncement: text,
-      };
+      const res = cancelTargetPlayReducer(prev, prev.currentPlayerIndex);
+      playSoundCues(res.sounds);
+      return res.state;
     });
-  }, []);
+  }, [isOnlineGame, multiplayer, playSoundCues]);
 
   const handleSelectTargetPlayer = useCallback(
     (targetIdx: number) => {
-      setGameState((prev) => {
-        if (prev.phase !== 'CHOOSING_TARGET' || !prev.pendingTargetCard) return prev;
-        const playerIdx = prev.currentPlayerIndex;
-        if (targetIdx === playerIdx || !prev.players[targetIdx]) return prev;
-
-        if (prev.gameMode === 'flex') {
-          const returnedCard = prev.pendingTargetCard;
-          const sourcePhase = prev.pendingTargetSourcePhase ?? 'PLAYING';
-          const updatedDiscard = prev.discardPile.filter((c) => c.id !== returnedCard.id);
-          const restoredPlayers = prev.players.map((p, idx) =>
-            idx === playerIdx
-              ? {
-                  ...p,
-                  hand: [...p.hand, returnedCard],
-                  calledUno: prev.pendingTargetPrevCalledUno ?? p.calledUno,
-                }
-              : p
-          );
-          const restoredState: GameState = {
-            ...prev,
-            phase: sourcePhase,
-            players: restoredPlayers,
-            discardPile: updatedDiscard,
-            pendingTargetCard: null,
-            pendingTargetUseFlex: false,
-            pendingTargetColor: undefined,
-            pendingTargetSourcePhase: undefined,
-            pendingTargetPrevCalledUno: undefined,
-          };
-          return applyCardPlay(
-            restoredState,
-            playerIdx,
-            returnedCard,
-            prev.pendingTargetColor ?? prev.activeColor,
-            false,
-            targetIdx,
-            prev.pendingTargetUseFlex ?? true
-          );
-        }
-
-      const card = prev.pendingTargetCard;
-      const player = prev.players[playerIdx];
-      const playerCount = prev.players.length;
-      const soundOn = settingsRef.current.soundEnabled;
-      const side = prev.activeSide;
-      let nextDrawPile = prev.drawPile;
-      let nextDiscardPile = prev.discardPile;
-      let finalPlayers = prev.players;
-      let bannerText = '';
-
-      if (card.value === 'wild_targeted_draw2') {
-        soundFx.actionDraw(soundOn);
-        const drawRes = drawCardsFromPiles(nextDrawPile, nextDiscardPile, 2);
-        nextDrawPile = drawRes.drawPile;
-        nextDiscardPile = drawRes.discardPile;
-        finalPlayers = prev.players.map((p, idx) =>
-          idx === targetIdx
-            ? {
-                ...p,
-                hand: sortHand([...p.hand, ...drawRes.drawn], side),
-                calledUno: false,
-                unoVulnerable: false,
-              }
-            : p
-        );
-        bannerText = `${player.name} hit ${finalPlayers[targetIdx].name} with Targeted +2 (turn continues normally)`;
-      } else {
-        soundFx.flipSide(soundOn, true);
-        const myHand = sortHand(prev.players[playerIdx].hand, side);
-        const targetHand = sortHand(prev.players[targetIdx].hand, side);
-
-        finalPlayers = prev.players.map((p, idx) => {
-          if (idx === playerIdx) {
-            const safeUno = targetHand.length === 1 && player.calledUno;
-            return {
-              ...p,
-              hand: targetHand,
-              calledUno: safeUno,
-              unoVulnerable: targetHand.length === 1 && !safeUno,
-            };
-          }
-          if (idx === targetIdx) {
-            return {
-              ...p,
-              hand: myHand,
-              calledUno: false,
-              unoVulnerable: myHand.length === 1,
-            };
-          }
-          return p;
-        });
-        bannerText = `${player.name} forced a hand swap with ${finalPlayers[targetIdx].name}!`;
+      if (isOnlineGame) {
+        multiplayer.sendGameAction({ type: 'select_target', targetIndex: targetIdx });
+        return;
       }
-
-      const nextIdx = getNextPlayerIndex(playerIdx, prev.direction, playerCount, 1);
-      const transition = transitionToTurn(
-        finalPlayers,
-        prev.viewingPlayerIndex,
-        nextIdx,
-        'PLAYING'
-      );
-
-      return {
-        ...prev,
-        phase: transition.phase,
-        nextPhaseAfterPass: transition.nextPhaseAfterPass,
-        viewingPlayerIndex: transition.viewingPlayerIndex,
-        players: finalPlayers,
-        drawPile: nextDrawPile,
-        discardPile: nextDiscardPile,
-        currentPlayerIndex: nextIdx,
-        pendingTargetCard: null,
-        pendingTargetSourcePhase: undefined,
-        pendingTargetPrevCalledUno: undefined,
-        banner: { id: Date.now(), text: bannerText, accent: 'neutral' },
-        ariaAnnouncement: `${bannerText}. ${finalPlayers[nextIdx].name}'s turn.`,
-      };
+      setGameState((prev) => {
+        const res = selectTargetPlayerReducer(
+          prev,
+          prev.currentPlayerIndex,
+          targetIdx,
+          reducerOptions()
+        );
+        playSoundCues(res.sounds);
+        return res.state;
       });
     },
-    [applyCardPlay]
+    [isOnlineGame, multiplayer, playSoundCues, reducerOptions]
   );
 
-  const handleSelectWildColor = useCallback((color: CardColor) => {
-    soundFx.wildSelect(settingsRef.current.soundEnabled);
-    const allowStacking = settingsRef.current.allowStacking;
-
-    setGameState((prev) => {
-      if (prev.phase !== 'CHOOSING_COLOR') return prev;
-      const player = prev.players[prev.currentPlayerIndex];
-      const playerCount = prev.players.length;
-
-      // Case 1: Flip card flipped onto a Wild face -> set color and advance turn
-      if (prev.pendingFlipWild) {
-        const nextIdx = getNextPlayerIndex(
-          prev.currentPlayerIndex,
-          prev.direction,
-          playerCount,
-          1
-        );
-        const transition = transitionToTurn(
-          prev.players,
-          prev.viewingPlayerIndex,
-          nextIdx,
-          'PLAYING'
-        );
-        const sideLabel = prev.activeSide === 'dark' ? 'Dark Side' : 'Light Side';
-        const bannerText = `${player.name} flipped to the ${sideLabel} — active color is ${COLOR_LABELS[color]}`;
-        return {
-          ...prev,
-          phase: transition.phase,
-          nextPhaseAfterPass: transition.nextPhaseAfterPass,
-          viewingPlayerIndex: transition.viewingPlayerIndex,
-          activeColor: color,
-          currentPlayerIndex: nextIdx,
-          pendingFlipWild: false,
-          pendingWildCard: null,
-          banner: { id: Date.now(), text: bannerText, accent: color },
-          ariaAnnouncement: `${bannerText}. ${prev.players[nextIdx].name}'s turn.`,
-        };
+  const handleSelectWildColor = useCallback(
+    (color: CardColor) => {
+      if (isOnlineGame) {
+        multiplayer.sendGameAction({ type: 'select_wild_color', color });
+        return;
       }
-
-      // Case 2: Opening card of the round was a Wild
-      if (!prev.pendingWildCard) {
-        return {
-          ...prev,
-          phase: 'PLAYING',
-          activeColor: color,
-          banner: {
-            id: Date.now(),
-            text: `${player.name} chose ${COLOR_LABELS[color]} — ${player.name}'s turn`,
-            accent: color,
-          },
-          ariaAnnouncement: `Starting color set to ${COLOR_LABELS[color]}. ${player.name}'s turn.`,
-        };
-      }
-
-      const card = prev.pendingWildCard;
-      const face = getCardFace(card, prev.activeSide);
-
-      if (prev.gameMode === 'flex') {
-        const sourcePhase = prev.pendingWildSourcePhase ?? 'PLAYING';
-        const useFlexChoice = Boolean(prev.pendingWildUseFlex);
-        const updatedDiscard = prev.discardPile.filter((c) => c.id !== card.id);
-        const restoredPlayers = prev.players.map((p, idx) =>
-          idx === prev.currentPlayerIndex
-            ? {
-                ...p,
-                hand: [...p.hand, card],
-                calledUno: prev.pendingWildPrevCalledUno ?? p.calledUno,
-              }
-            : p
-        );
-        const restoredState: GameState = {
-          ...prev,
-          phase: sourcePhase,
-          players: restoredPlayers,
-          discardPile: updatedDiscard,
-          pendingWildCard: null,
-          pendingFlipWild: false,
-          pendingWildUseFlex: false,
-          pendingWildSourcePhase: undefined,
-          pendingWildPrevCalledUno: undefined,
-          pendingWild4BluffInfo: null,
-        };
-        return applyCardPlay(
-          restoredState,
+      setGameState((prev) => {
+        const res = selectWildColorReducer(
+          prev,
           prev.currentPlayerIndex,
-          card,
           color,
-          false,
-          undefined,
-          useFlexChoice
+          reducerOptions()
         );
-      }
-
-      if (face.value === 'wild') {
-        const nextIdx = getNextPlayerIndex(
-          prev.currentPlayerIndex,
-          prev.direction,
-          playerCount,
-          1
-        );
-        const transition = transitionToTurn(
-          prev.players,
-          prev.viewingPlayerIndex,
-          nextIdx,
-          'PLAYING'
-        );
-        const bannerText = `${player.name} played Wild — active color is ${COLOR_LABELS[color]}`;
-        return {
-          ...prev,
-          phase: transition.phase,
-          nextPhaseAfterPass: transition.nextPhaseAfterPass,
-          viewingPlayerIndex: transition.viewingPlayerIndex,
-          activeColor: color,
-          currentPlayerIndex: nextIdx,
-          pendingDrawStack: null,
-          pendingWildCard: null,
-          pendingFlipWild: false,
-          pendingWild4BluffInfo: null,
-          banner: {
-            id: Date.now(),
-            text: bannerText,
-            accent: color,
-          },
-          ariaAnnouncement: `${bannerText}. ${prev.players[nextIdx].name}'s turn.`,
-        };
-      }
-
-      // Case 3: Wild Draw Two / Wild Draw Four / Wild Draw Color
-      const victimIdx = getNextPlayerIndex(
-        prev.currentPlayerIndex,
-        prev.direction,
-        playerCount,
-        1
-      );
-
-      if (allowStacking && (face.value === 'wild4' || face.value === 'wild_draw2')) {
-        const added = face.value === 'wild_draw2' ? 2 : 4;
-        const stackedCount = (prev.pendingDrawStack?.count ?? 0) + added;
-        const transition = transitionToTurn(
-          prev.players,
-          prev.viewingPlayerIndex,
-          victimIdx,
-          'PLAYING'
-        );
-        const cardLabel = face.value === 'wild_draw2' ? 'Wild Draw Two' : 'Wild +4';
-        const bannerText = `${player.name} stacked ${cardLabel} (${COLOR_LABELS[color]}, Total +${stackedCount}) — ${prev.players[victimIdx].name} may stack or take ${stackedCount}`;
-        return {
-          ...prev,
-          phase: transition.phase,
-          nextPhaseAfterPass: transition.nextPhaseAfterPass,
-          viewingPlayerIndex: transition.viewingPlayerIndex,
-          activeColor: color,
-          currentPlayerIndex: victimIdx,
-          pendingDrawStack: {
-            count: stackedCount,
-            cardType: face.value === 'wild_draw2' ? 'wild_draw2' : 'wild4',
-          },
-          pendingWildCard: null,
-          pendingFlipWild: false,
-          pendingWild4BluffInfo: null,
-          banner: {
-            id: Date.now(),
-            text: bannerText,
-            accent: color,
-          },
-          ariaAnnouncement: bannerText,
-        };
-      }
-
-      // Official Wild Draw Challenge flow (wild4, wild_draw2, wild_draw_color)
-      const bluffInfo = prev.pendingWild4BluffInfo ?? {
-        previousActiveColor: prev.activeColor,
-        wasBluff: false,
-        matchingCardsHeld: [],
-      };
-      const challengeCardValue: 'wild4' | 'wild_draw2' | 'wild_draw_color' =
-        face.value === 'wild_draw_color'
-          ? 'wild_draw_color'
-          : face.value === 'wild_draw2'
-          ? 'wild_draw2'
-          : 'wild4';
-
-      const transition = transitionToTurn(
-        prev.players,
-        prev.viewingPlayerIndex,
-        victimIdx,
-        'WILD4_CHALLENGE'
-      );
-      const cardName =
-        challengeCardValue === 'wild_draw_color'
-          ? 'Wild Draw Color'
-          : challengeCardValue === 'wild_draw2'
-          ? 'Wild Draw Two'
-          : 'Wild +4';
-      const bannerText = `${player.name} played ${cardName} (${COLOR_LABELS[color]}) — ${prev.players[victimIdx].name} may accept or challenge`;
-
-      return {
-        ...prev,
-        phase: transition.phase,
-        nextPhaseAfterPass: transition.nextPhaseAfterPass,
-        viewingPlayerIndex: transition.viewingPlayerIndex,
-        activeColor: color,
-        currentPlayerIndex: victimIdx,
-        pendingDrawStack: null,
-        pendingWildCard: null,
-        pendingFlipWild: false,
-        pendingWild4BluffInfo: null,
-        wild4Challenge: {
-          offenderIndex: prev.currentPlayerIndex,
-          victimIndex: victimIdx,
-          previousActiveColor: bluffInfo.previousActiveColor,
-          chosenColor: color,
-          cardValue: challengeCardValue,
-          wasBluff: bluffInfo.wasBluff,
-          matchingCardsHeld: bluffInfo.matchingCardsHeld,
-        },
-        banner: {
-          id: Date.now(),
-          text: bannerText,
-          accent: color,
-        },
-        ariaAnnouncement: bannerText,
-      };
-    });
-  }, [applyCardPlay]);
-
-  const handleWild4ChallengeDecision = useCallback((challengeBluff: boolean) => {
-    setGameState((prev) => {
-      if (prev.phase !== 'WILD4_CHALLENGE' || !prev.wild4Challenge) return prev;
-      const { offenderIndex, victimIndex, previousActiveColor, chosenColor, cardValue, wasBluff } =
-        prev.wild4Challenge;
-      const offender = prev.players[offenderIndex];
-      const victim = prev.players[victimIndex];
-      const playerCount = prev.players.length;
-      const soundOn = settingsRef.current.soundEnabled;
-      const side = prev.activeSide;
-
-      const fixedBaseCount = cardValue === 'wild_draw2' ? 2 : 4;
-      const fixedFailCount = cardValue === 'wild_draw2' ? 4 : 6;
-
-      if (!challengeBluff) {
-        soundFx.actionDraw(soundOn);
-        const drawRes =
-          cardValue === 'wild_draw_color'
-            ? drawUntilColor(prev.drawPile, prev.discardPile, chosenColor, side)
-            : drawCardsFromPiles(prev.drawPile, prev.discardPile, fixedBaseCount);
-
-        const updatedPlayers = prev.players.map((p, idx) =>
-          idx === victimIndex
-            ? {
-                ...p,
-                hand: sortHand([...p.hand, ...drawRes.drawn], side),
-                calledUno: false,
-                unoVulnerable: false,
-              }
-            : p
-        );
-        const nextIdx = getNextPlayerIndex(victimIndex, prev.direction, playerCount, 1);
-        const transition = transitionToTurn(
-          updatedPlayers,
-          prev.viewingPlayerIndex,
-          nextIdx,
-          'PLAYING'
-        );
-        const text =
-          cardValue === 'wild_draw_color'
-            ? `${victim.name} drew ${drawRes.drawn.length} cards until ${COLOR_LABELS[chosenColor]} and lost turn`
-            : `${victim.name} accepted +${fixedBaseCount} and drew ${drawRes.drawn.length} cards`;
-        return {
-          ...prev,
-          phase: transition.phase,
-          nextPhaseAfterPass: transition.nextPhaseAfterPass,
-          viewingPlayerIndex: transition.viewingPlayerIndex,
-          players: updatedPlayers,
-          drawPile: drawRes.drawPile,
-          discardPile: drawRes.discardPile,
-          currentPlayerIndex: nextIdx,
-          wild4Challenge: null,
-          banner: { id: Date.now(), text, accent: prev.activeColor },
-          ariaAnnouncement: `${text}. ${updatedPlayers[nextIdx].name}'s turn.`,
-        };
-      }
-
-      if (wasBluff) {
-        soundFx.unoCall(soundOn);
-        const drawRes =
-          cardValue === 'wild_draw_color'
-            ? drawUntilColor(prev.drawPile, prev.discardPile, chosenColor, side)
-            : drawCardsFromPiles(prev.drawPile, prev.discardPile, fixedBaseCount);
-
-        const updatedPlayers = prev.players.map((p, idx) =>
-          idx === offenderIndex
-            ? {
-                ...p,
-                hand: sortHand([...p.hand, ...drawRes.drawn], side),
-                calledUno: false,
-                unoVulnerable: false,
-              }
-            : p
-        );
-        const transition = transitionToTurn(
-          updatedPlayers,
-          prev.viewingPlayerIndex,
-          victimIndex,
-          'PLAYING'
-        );
-        const text =
-          cardValue === 'wild_draw_color'
-            ? `Bluff caught! ${offender.name} held ${COLOR_LABELS[previousActiveColor]} and drew ${drawRes.drawn.length} cards until ${COLOR_LABELS[chosenColor]} — ${victim.name}'s turn`
-            : `Bluff caught! ${offender.name} held ${COLOR_LABELS[previousActiveColor]} and draws ${drawRes.drawn.length} — ${victim.name}'s turn`;
-        return {
-          ...prev,
-          phase: transition.phase,
-          nextPhaseAfterPass: transition.nextPhaseAfterPass,
-          viewingPlayerIndex: transition.viewingPlayerIndex,
-          players: updatedPlayers,
-          drawPile: drawRes.drawPile,
-          discardPile: drawRes.discardPile,
-          currentPlayerIndex: victimIndex,
-          wild4Challenge: null,
-          banner: { id: Date.now(), text, accent: prev.activeColor },
-          ariaAnnouncement: text,
-        };
-      }
-
-      soundFx.penalty(soundOn);
-      let drawnCards: UnoCard[] = [];
-      let nextDrawPile = prev.drawPile;
-      let nextDiscardPile = prev.discardPile;
-
-      if (cardValue === 'wild_draw_color') {
-        const untilRes = drawUntilColor(nextDrawPile, nextDiscardPile, chosenColor, side);
-        const extraRes = drawCardsFromPiles(untilRes.drawPile, untilRes.discardPile, 2);
-        drawnCards = [...untilRes.drawn, ...extraRes.drawn];
-        nextDrawPile = extraRes.drawPile;
-        nextDiscardPile = extraRes.discardPile;
-      } else {
-        const failRes = drawCardsFromPiles(nextDrawPile, nextDiscardPile, fixedFailCount);
-        drawnCards = failRes.drawn;
-        nextDrawPile = failRes.drawPile;
-        nextDiscardPile = failRes.discardPile;
-      }
-
-      const updatedPlayers = prev.players.map((p, idx) =>
-        idx === victimIndex
-          ? {
-              ...p,
-              hand: sortHand([...p.hand, ...drawnCards], side),
-              calledUno: false,
-              unoVulnerable: false,
-            }
-          : p
-      );
-      const nextIdx = getNextPlayerIndex(victimIndex, prev.direction, playerCount, 1);
-      const transition = transitionToTurn(
-        updatedPlayers,
-        prev.viewingPlayerIndex,
-        nextIdx,
-        'PLAYING'
-      );
-      const text =
-        cardValue === 'wild_draw_color'
-          ? `Challenge failed! ${offender.name} had no ${COLOR_LABELS[previousActiveColor]} — ${victim.name} drew ${drawnCards.length} cards (until ${COLOR_LABELS[chosenColor]} + 2)`
-          : `Challenge failed! ${offender.name} had no ${COLOR_LABELS[previousActiveColor]} — ${victim.name} draws ${drawnCards.length}`;
-      return {
-        ...prev,
-        phase: transition.phase,
-        nextPhaseAfterPass: transition.nextPhaseAfterPass,
-        viewingPlayerIndex: transition.viewingPlayerIndex,
-        players: updatedPlayers,
-        drawPile: nextDrawPile,
-        discardPile: nextDiscardPile,
-        currentPlayerIndex: nextIdx,
-        wild4Challenge: null,
-        banner: { id: Date.now(), text, accent: prev.activeColor },
-        ariaAnnouncement: `${text}. ${updatedPlayers[nextIdx].name}'s turn.`,
-      };
-    });
-  }, []);
-
-  const executeDrawCard = useCallback(
-    (prev: GameState, playerIndex: number): GameState => {
-      const player = prev.players[playerIndex];
-      const topDiscard = prev.discardPile[prev.discardPile.length - 1];
-      const soundOn = settingsRef.current.soundEnabled;
-      const playerCount = prev.players.length;
-      const side = prev.activeSide;
-
-      // Case A: Accepting an active stacked penalty (+1 / +2 / +4 / +5)
-      if (prev.pendingDrawStack) {
-        soundFx.actionDraw(soundOn);
-        const penaltyCount = prev.pendingDrawStack.count;
-        const drawRes = drawCardsFromPiles(prev.drawPile, prev.discardPile, penaltyCount);
-        const updatedPlayers = prev.players.map((p, idx) => {
-          if (idx !== playerIndex) return { ...p, unoVulnerable: false };
-          const combined = [...p.hand, ...drawRes.drawn];
-          return {
-            ...p,
-            hand: sortHand(combined, side),
-            calledUno: false,
-            unoVulnerable: false,
-          };
-        });
-        const nextIdx = getNextPlayerIndex(playerIndex, prev.direction, playerCount, 1);
-        const transition = transitionToTurn(
-          updatedPlayers,
-          prev.viewingPlayerIndex,
-          nextIdx,
-          'PLAYING'
-        );
-        const text = `${player.name} took +${penaltyCount} stacked cards and lost their turn`;
-        return {
-          ...prev,
-          phase: transition.phase,
-          nextPhaseAfterPass: transition.nextPhaseAfterPass,
-          viewingPlayerIndex: transition.viewingPlayerIndex,
-          players: updatedPlayers,
-          drawPile: drawRes.drawPile,
-          discardPile: drawRes.discardPile,
-          currentPlayerIndex: nextIdx,
-          pendingDrawStack: null,
-          drawnPlayableCard: null,
-          banner: { id: Date.now(), text, accent: prev.activeColor },
-          ariaAnnouncement: `${text}. ${updatedPlayers[nextIdx].name}'s turn.`,
-        };
-      }
-
-      // Case B: Regular official 1-card draw (auto-clustered by color on activeSide!)
-      soundFx.drawCard(soundOn);
-      const drawRes = drawCardsFromPiles(prev.drawPile, prev.discardPile, 1);
-      const drawnCard = drawRes.drawn[0];
-
-      const playersCleared = prev.players.map((p, idx) => {
-        if (idx !== playerIndex) return { ...p, unoVulnerable: false };
-        if (!drawnCard) return p;
-        return {
-          ...p,
-          hand: sortHand([...p.hand, drawnCard], side),
-          calledUno: false,
-          unoVulnerable: false,
-        };
+        playSoundCues(res.sounds);
+        return res.state;
       });
-
-      if (!drawnCard) {
-        const nextIdx = getNextPlayerIndex(playerIndex, prev.direction, playerCount, 1);
-        const transition = transitionToTurn(
-          playersCleared,
-          prev.viewingPlayerIndex,
-          nextIdx,
-          'PLAYING'
-        );
-        const text = `Deck empty — ${player.name} passes`;
-        return {
-          ...prev,
-          phase: transition.phase,
-          nextPhaseAfterPass: transition.nextPhaseAfterPass,
-          viewingPlayerIndex: transition.viewingPlayerIndex,
-          players: playersCleared,
-          currentPlayerIndex: nextIdx,
-          banner: { id: Date.now(), text, accent: prev.activeColor },
-          ariaAnnouncement: text,
-        };
-      }
-
-      const drawnIsPlayable =
-        topDiscard &&
-        canPlayCard(
-          drawnCard,
-          topDiscard,
-          prev.activeColor,
-          null,
-          side,
-          prev.gameMode === 'flex' ? player.powerCardOn : false
-        );
-
-      if (drawnIsPlayable) {
-        if (player.type === 'human') {
-          const text = `Drew ${getCardLabel(drawnCard, side)} — play it now or keep & pass`;
-          return {
-            ...prev,
-            phase: 'DRAWN_CARD_DECISION',
-            players: playersCleared,
-            drawPile: drawRes.drawPile,
-            discardPile: drawRes.discardPile,
-            drawnPlayableCard: drawnCard,
-            banner: { id: Date.now(), text, accent: prev.activeColor },
-            ariaAnnouncement: text,
-          };
-        }
-
-        const shouldPlay = player.difficulty === 'casual' ? Math.random() < 0.85 : true;
-        if (shouldPlay) {
-          const intermediateState: GameState = {
-            ...prev,
-            players: playersCleared,
-            drawPile: drawRes.drawPile,
-            discardPile: drawRes.discardPile,
-          };
-          const drawnFace = getCardFace(drawnCard, side);
-          const chosenColor =
-            drawnFace.color === 'black'
-              ? pickBestColorForHand(
-                  playersCleared[playerIndex].hand.filter((c) => c.id !== drawnCard.id),
-                  side
-                )
-              : undefined;
-          let chosenTargetIndex: number | undefined;
-          if (
-            prev.gameMode === 'all_wild' &&
-            (drawnFace.value === 'wild_targeted_draw2' || drawnFace.value === 'wild_forced_swap')
-          ) {
-            const opponents = playersCleared
-              .map((p, idx) => ({ idx, count: p.hand.length }))
-              .filter((o) => o.idx !== playerIndex)
-              .sort((a, b) => a.count - b.count);
-            chosenTargetIndex = opponents[0]?.idx;
-          }
-          return applyCardPlay(
-            intermediateState,
-            playerIndex,
-            drawnCard,
-            chosenColor,
-            false,
-            chosenTargetIndex,
-            prev.gameMode === 'flex' ? false : undefined
-          );
-        }
-      }
-
-      const nextIdx = getNextPlayerIndex(playerIndex, prev.direction, playerCount, 1);
-      const transition = transitionToTurn(
-        playersCleared,
-        prev.viewingPlayerIndex,
-        nextIdx,
-        'PLAYING'
-      );
-      const text = `${player.name} drew 1 card${drawRes.reshuffled ? ' (discard reshuffled)' : ''}`;
-      return {
-        ...prev,
-        phase: transition.phase,
-        nextPhaseAfterPass: transition.nextPhaseAfterPass,
-        viewingPlayerIndex: transition.viewingPlayerIndex,
-        players: playersCleared,
-        drawPile: drawRes.drawPile,
-        discardPile: drawRes.discardPile,
-        currentPlayerIndex: nextIdx,
-        drawnPlayableCard: null,
-        banner: { id: Date.now(), text, accent: prev.activeColor },
-        ariaAnnouncement: `${text}. ${playersCleared[nextIdx].name}'s turn.`,
-      };
     },
-    [applyCardPlay]
+    [isOnlineGame, multiplayer, playSoundCues, reducerOptions]
+  );
+
+  const handleWild4ChallengeDecision = useCallback(
+    (challengeBluff: boolean) => {
+      if (isOnlineGame) {
+        multiplayer.sendGameAction({ type: 'wild4_challenge', challengeBluff });
+        return;
+      }
+      setGameState((prev) => {
+        if (!prev.wild4Challenge) return prev;
+        const res = wild4ChallengeDecisionReducer(
+          prev,
+          prev.wild4Challenge.victimIndex,
+          challengeBluff,
+          false
+        );
+        playSoundCues(res.sounds);
+        return res.state;
+      });
+    },
+    [isOnlineGame, multiplayer, playSoundCues]
   );
 
   const handleHumanDraw = useCallback(() => {
+    if (isOnlineGame) {
+      multiplayer.sendGameAction({ type: 'draw_card' });
+      return;
+    }
     setGameState((prev) => {
       if (prev.phase !== 'PLAYING') return prev;
       if (prev.currentPlayerIndex !== prev.viewingPlayerIndex) return prev;
       if (prev.players[prev.currentPlayerIndex]?.type !== 'human') return prev;
-      return executeDrawCard(prev, prev.currentPlayerIndex);
+      const res = executeDrawCardReducer(prev, prev.currentPlayerIndex, reducerOptions());
+      playSoundCues(res.sounds);
+      return res.state;
     });
-  }, [executeDrawCard]);
+  }, [isOnlineGame, multiplayer, playSoundCues, reducerOptions]);
 
   const handlePlayDrawnCard = useCallback(() => {
+    if (isOnlineGame) {
+      multiplayer.sendGameAction({ type: 'play_drawn' });
+      return;
+    }
     setGameState((prev) => {
-      if (prev.phase !== 'DRAWN_CARD_DECISION' || !prev.drawnPlayableCard) return prev;
-      return applyCardPlay(prev, prev.currentPlayerIndex, prev.drawnPlayableCard);
+      const res = playDrawnCardReducer(prev, prev.currentPlayerIndex, reducerOptions());
+      playSoundCues(res.sounds);
+      return res.state;
     });
-  }, [applyCardPlay]);
+  }, [isOnlineGame, multiplayer, playSoundCues, reducerOptions]);
 
   const handleKeepDrawnCard = useCallback(() => {
-    soundFx.click(settingsRef.current.soundEnabled);
+    if (isOnlineGame) {
+      multiplayer.sendGameAction({ type: 'keep_drawn' });
+      return;
+    }
     setGameState((prev) => {
-      if (prev.phase !== 'DRAWN_CARD_DECISION') return prev;
-      const player = prev.players[prev.currentPlayerIndex];
-      const sortedPlayers = prev.players.map((p, idx) =>
-        idx === prev.currentPlayerIndex && p.type === 'human'
-          ? { ...p, hand: sortHand(p.hand, prev.activeSide) }
-          : p
-      );
-      const nextIdx = getNextPlayerIndex(
-        prev.currentPlayerIndex,
-        prev.direction,
-        sortedPlayers.length,
-        1
-      );
-      const transition = transitionToTurn(
-        sortedPlayers,
-        prev.viewingPlayerIndex,
-        nextIdx,
-        'PLAYING'
-      );
-      const text = `${player.name} kept the drawn card and passed`;
-      return {
-        ...prev,
-        phase: transition.phase,
-        nextPhaseAfterPass: transition.nextPhaseAfterPass,
-        viewingPlayerIndex: transition.viewingPlayerIndex,
-        players: sortedPlayers,
-        currentPlayerIndex: nextIdx,
-        drawnPlayableCard: null,
-        banner: { id: Date.now(), text, accent: prev.activeColor },
-        ariaAnnouncement: `${text}. ${sortedPlayers[nextIdx].name}'s turn.`,
-      };
+      const res = keepDrawnCardReducer(prev, prev.currentPlayerIndex, false);
+      playSoundCues(res.sounds);
+      return res.state;
     });
-  }, []);
+  }, [isOnlineGame, multiplayer, playSoundCues]);
 
-  const handleCallUno = useCallback((playerIndex: number) => {
-    soundFx.unoCall(settingsRef.current.soundEnabled);
-    setGameState((prev) => {
-      const target = prev.players[playerIndex];
-      if (!target) return prev;
-      const canCall =
-        (target.hand.length === 2 && prev.currentPlayerIndex === playerIndex) ||
-        (target.hand.length === 1 && target.unoVulnerable);
-      if (!canCall) return prev;
+  const handleCallUno = useCallback(
+    (playerIndex: number) => {
+      if (isOnlineGame) {
+        multiplayer.sendGameAction({ type: 'call_uno' });
+        return;
+      }
+      setGameState((prev) => {
+        const res = callUnoReducer(prev, playerIndex);
+        playSoundCues(res.sounds);
+        return res.state;
+      });
+    },
+    [isOnlineGame, multiplayer, playSoundCues]
+  );
 
-      const updatedPlayers = prev.players.map((p, idx) =>
-        idx === playerIndex ? { ...p, calledUno: true, unoVulnerable: false } : p
-      );
-      const text = `${target.name} called UNO!`;
-      return {
-        ...prev,
-        players: updatedPlayers,
-        banner: { id: Date.now(), text, accent: prev.activeColor },
-        ariaAnnouncement: text,
-      };
-    });
-  }, []);
-
-  const handleCatchUno = useCallback((targetIndex: number) => {
-    soundFx.penalty(settingsRef.current.soundEnabled);
-    setGameState((prev) => {
-      const target = prev.players[targetIndex];
-      if (!target || !target.unoVulnerable || target.hand.length !== 1) return prev;
-
-      const drawRes = drawCardsFromPiles(prev.drawPile, prev.discardPile, 2);
-      const updatedPlayers = prev.players.map((p, idx) =>
-        idx === targetIndex
-          ? {
-              ...p,
-              hand: sortHand([...p.hand, ...drawRes.drawn], prev.activeSide),
-              calledUno: false,
-              unoVulnerable: false,
-            }
-          : p
-      );
-      const text = `${target.name} forgot to call UNO and draws 2 penalty cards!`;
-      return {
-        ...prev,
-        players: updatedPlayers,
-        drawPile: drawRes.drawPile,
-        discardPile: drawRes.discardPile,
-        banner: { id: Date.now(), text, accent: prev.activeColor },
-        ariaAnnouncement: text,
-      };
-    });
-  }, []);
+  const handleCatchUno = useCallback(
+    (targetIndex: number) => {
+      if (isOnlineGame) {
+        multiplayer.sendGameAction({ type: 'catch_uno', targetIndex });
+        return;
+      }
+      setGameState((prev) => {
+        const res = catchUnoReducer(prev, prev.viewingPlayerIndex, targetIndex);
+        playSoundCues(res.sounds);
+        return res.state;
+      });
+    },
+    [isOnlineGame, multiplayer, playSoundCues]
+  );
 
   const handleSortViewerHand = useCallback(() => {
-    soundFx.click(settingsRef.current.soundEnabled);
+    if (isOnlineGame) {
+      multiplayer.sendGameAction({ type: 'sort_hand' });
+      return;
+    }
     setGameState((prev) => {
-      const updatedPlayers = prev.players.map((p, idx) =>
-        idx === prev.viewingPlayerIndex ? { ...p, hand: sortHand(p.hand, prev.activeSide) } : p
-      );
-      return { ...prev, players: updatedPlayers };
+      const res = sortHandReducer(prev, prev.viewingPlayerIndex);
+      playSoundCues(res.sounds);
+      return res.state;
     });
-  }, []);
+  }, [isOnlineGame, multiplayer, playSoundCues]);
 
   const handleSelectTheme = useCallback((theme: TableTheme) => {
     soundFx.click(settingsRef.current.soundEnabled);
@@ -2043,8 +555,10 @@ export default function App() {
     });
   }, []);
 
-  // Bot Turn & Bot Wild +4 Challenge Automation (with 2v2 partner signal responsiveness!)
+  // Local Bot Turn & Bot Wild +4 Challenge Automation (skipped in online rooms where server drives bots)
   useEffect(() => {
+    if (isOnlineGame) return;
+
     if (gameState.phase === 'PLAYING') {
       const current = gameState.players[gameState.currentPlayerIndex];
       if (!current || current.type !== 'bot') return;
@@ -2060,19 +574,23 @@ export default function App() {
           const queuedSignal = pendingBotSignalsRef.current[botIdx] ?? null;
           delete pendingBotSignalsRef.current[botIdx];
 
+          const opts = reducerOptions();
           const decision = decideBotMove(prev, botIdx, queuedSignal);
-          if (decision.action === 'play' && decision.card) {
-            return applyCardPlay(
-              prev,
-              botIdx,
-              decision.card,
-              decision.chosenColor,
-              decision.callUno,
-              decision.chosenTargetIndex,
-              decision.useFlex
-            );
-          }
-          return executeDrawCard(prev, botIdx);
+          const res =
+            decision.action === 'play' && decision.card
+              ? applyCardPlayReducer(
+                  prev,
+                  botIdx,
+                  decision.card,
+                  opts,
+                  decision.chosenColor,
+                  decision.callUno,
+                  decision.chosenTargetIndex,
+                  decision.useFlex
+                )
+              : executeDrawCardReducer(prev, botIdx, opts);
+          playSoundCues(res.sounds);
+          return res.state;
         });
       }, delay);
 
@@ -2096,20 +614,21 @@ export default function App() {
       return () => window.clearTimeout(timer);
     }
   }, [
+    isOnlineGame,
     gameState.phase,
     gameState.currentPlayerIndex,
     gameState.wild4Challenge,
     gameState.players,
     gameState.banner.id,
     settings.gameSpeed,
-    applyCardPlay,
-    executeDrawCard,
+    playSoundCues,
+    reducerOptions,
     handleWild4ChallengeDecision,
   ]);
 
-  // Bot Catching Forgotten UNO Calls (only opponents catch in 2v2, never your own partner!)
+  // Local Bot Catching Forgotten UNO Calls
   useEffect(() => {
-    if (gameState.phase !== 'PLAYING') return;
+    if (isOnlineGame || gameState.phase !== 'PLAYING') return;
     const vulnerableIdx = gameState.players.findIndex((p) => p.unoVulnerable && p.hand.length === 1);
     if (vulnerableIdx < 0) return;
 
@@ -2133,18 +652,18 @@ export default function App() {
     }, 1150);
 
     return () => window.clearTimeout(timer);
-  }, [gameState.phase, gameState.gameMode, gameState.players, handleCatchUno]);
+  }, [isOnlineGame, gameState.phase, gameState.gameMode, gameState.players, handleCatchUno]);
 
   useEffect(() => {
-    const handLen = gameState.players[gameState.viewingPlayerIndex]?.hand.length ?? 0;
+    const handLen = displayState.players[displayState.viewingPlayerIndex]?.hand.length ?? 0;
     if (handLen > 0 && focusedCardIndex >= handLen) {
       setFocusedCardIndex(handLen - 1);
     }
-  }, [gameState.players, gameState.viewingPlayerIndex, focusedCardIndex]);
+  }, [displayState.players, displayState.viewingPlayerIndex, focusedCardIndex]);
 
-  // Keyboard Accessibility Shortcuts
+  // Keyboard Accessibility Shortcuts (works in both Local & Online games)
   useEffect(() => {
-    if (gameState.phase === 'LOBBY' || rulesOpen) return;
+    if (displayState.phase === 'LOBBY' || rulesOpen) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -2165,14 +684,14 @@ export default function App() {
         return;
       }
 
-      const viewer = gameState.players[gameState.viewingPlayerIndex];
+      const viewer = displayState.players[displayState.viewingPlayerIndex];
       if (!viewer || viewer.type !== 'human') return;
 
       const isButtonFocused = target?.tagName === 'BUTTON';
 
       if (
-        gameState.phase === 'DRAWN_CARD_DECISION' &&
-        gameState.currentPlayerIndex === gameState.viewingPlayerIndex
+        displayState.phase === 'DRAWN_CARD_DECISION' &&
+        displayState.currentPlayerIndex === displayState.viewingPlayerIndex
       ) {
         if (key === 'p') {
           e.preventDefault();
@@ -2184,15 +703,15 @@ export default function App() {
         return;
       }
 
-      if (gameState.phase !== 'PLAYING') return;
+      if (displayState.phase !== 'PLAYING') return;
 
       if (key === 'u') {
         e.preventDefault();
-        handleCallUno(gameState.viewingPlayerIndex);
+        handleCallUno(displayState.viewingPlayerIndex);
         return;
       }
 
-      if (gameState.currentPlayerIndex !== gameState.viewingPlayerIndex) return;
+      if (displayState.currentPlayerIndex !== displayState.viewingPlayerIndex) return;
 
       if (key === 'd') {
         e.preventDefault();
@@ -2207,17 +726,17 @@ export default function App() {
         );
       } else if (!isButtonFocused && (e.key === 'Enter' || e.key === ' ')) {
         const focusedCard = viewer.hand[focusedCardIndex];
-        const topDiscard = gameState.discardPile[gameState.discardPile.length - 1];
+        const topDiscard = displayState.discardPile[displayState.discardPile.length - 1];
         if (
           focusedCard &&
           topDiscard &&
           canPlayCard(
             focusedCard,
             topDiscard,
-            gameState.activeColor,
-            gameState.pendingDrawStack,
-            gameState.activeSide,
-            gameState.gameMode === 'flex' ? viewer.powerCardOn : false
+            displayState.activeColor,
+            displayState.pendingDrawStack,
+            displayState.activeSide,
+            displayState.gameMode === 'flex' ? viewer.powerCardOn : false
           )
         ) {
           e.preventDefault();
@@ -2229,15 +748,15 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
-    gameState.phase,
-    gameState.gameMode,
-    gameState.activeSide,
-    gameState.players,
-    gameState.viewingPlayerIndex,
-    gameState.currentPlayerIndex,
-    gameState.discardPile,
-    gameState.activeColor,
-    gameState.pendingDrawStack,
+    displayState.phase,
+    displayState.gameMode,
+    displayState.activeSide,
+    displayState.players,
+    displayState.viewingPlayerIndex,
+    displayState.currentPlayerIndex,
+    displayState.discardPile,
+    displayState.activeColor,
+    displayState.pendingDrawStack,
     focusedCardIndex,
     rulesOpen,
     handleCallUno,
@@ -2247,21 +766,46 @@ export default function App() {
     handlePlayDrawnCard,
   ]);
 
-  const activePlayer = gameState.players[gameState.currentPlayerIndex];
+  const activePlayer = displayState.players[displayState.currentPlayerIndex];
+  const isViewerActiveModalOwner =
+    displayState.currentPlayerIndex === displayState.viewingPlayerIndex &&
+    Boolean(activePlayer) &&
+    activePlayer?.type === 'human';
+
+  const onlineHandlers = useMemo(
+    () => ({
+      connected: multiplayer.connected,
+      connecting: multiplayer.connecting,
+      roomLobby: multiplayer.roomLobby,
+      mySeatIndex: multiplayer.mySeatIndex,
+      error: multiplayer.error,
+      initialInviteCode: multiplayer.initialInviteCode,
+      onClearError: multiplayer.clearError,
+      onCreateRoom: multiplayer.createRoom,
+      onJoinRoom: multiplayer.joinRoom,
+      onUpdateConfig: multiplayer.updateConfig,
+      onUpdateMe: multiplayer.updateMe,
+      onSwitchSeat: multiplayer.switchSeat,
+      onStartGame: multiplayer.startGame,
+      onLeaveRoom: multiplayer.leaveRoom,
+    }),
+    [multiplayer]
+  );
 
   return (
     <>
-      {gameState.phase === 'LOBBY' ? (
+      {displayState.phase === 'LOBBY' ? (
         <LobbyView
           settings={settings}
           onUpdateSettings={setSettings}
           onStartGame={handleStartGame}
           onOpenRules={() => setRulesOpen(true)}
+          online={onlineHandlers}
         />
       ) : (
         <GameTableView
-          state={gameState}
-          settings={settings}
+          state={displayState}
+          settings={effectiveSettings}
           focusedCardIndex={focusedCardIndex}
           activeSignals={activeSignals}
           onFocusCardIndex={setFocusedCardIndex}
@@ -2282,88 +826,93 @@ export default function App() {
           }
           onOpenRules={() => setRulesOpen(true)}
           onExitToLobby={handleExitToLobby}
+          roomCode={isOnlineGame ? multiplayer.roomLobby?.code : undefined}
         />
       )}
 
-      {gameState.phase === 'CHOOSING_COLOR' && activePlayer && activePlayer.type === 'human' && (
+      {displayState.phase === 'CHOOSING_COLOR' && isViewerActiveModalOwner && activePlayer && (
         <WildColorModal
           playerName={activePlayer.name}
-          activeSide={gameState.activeSide}
+          activeSide={displayState.activeSide}
           cardValue={
-            gameState.pendingWildCard
-              ? getCardFace(gameState.pendingWildCard, gameState.activeSide).value
+            displayState.pendingWildCard
+              ? getCardFace(displayState.pendingWildCard, displayState.activeSide).value
               : undefined
           }
-          isOpeningWild={gameState.pendingWildCard === null && !gameState.pendingFlipWild}
-          isFlipWild={Boolean(gameState.pendingFlipWild)}
-          colorblindSymbols={settings.colorblindSymbols}
+          isOpeningWild={displayState.pendingWildCard === null && !displayState.pendingFlipWild}
+          isFlipWild={Boolean(displayState.pendingFlipWild)}
+          colorblindSymbols={effectiveSettings.colorblindSymbols}
           onSelectColor={handleSelectWildColor}
           onCancel={
-            gameState.pendingWildCard && !gameState.pendingFlipWild
+            displayState.pendingWildCard && !displayState.pendingFlipWild
               ? handleCancelWildPlay
               : undefined
           }
         />
       )}
 
-      {gameState.phase === 'CHOOSING_FLEX' &&
-        gameState.pendingFlexCard &&
-        activePlayer &&
-        activePlayer.type === 'human' && (
+      {displayState.phase === 'CHOOSING_FLEX' &&
+        displayState.pendingFlexCard &&
+        isViewerActiveModalOwner &&
+        activePlayer && (
           <FlexChoiceModal
             playerName={activePlayer.name}
-            cardValue={getCardFace(gameState.pendingFlexCard, gameState.activeSide).value}
+            cardValue={getCardFace(displayState.pendingFlexCard, displayState.activeSide).value}
             onChoose={handleFlexChoice}
             onCancel={handleCancelFlexChoice}
           />
         )}
 
-      {gameState.phase === 'CHOOSING_TARGET' &&
-        gameState.pendingTargetCard &&
-        activePlayer &&
-        activePlayer.type === 'human' && (
+      {displayState.phase === 'CHOOSING_TARGET' &&
+        displayState.pendingTargetCard &&
+        isViewerActiveModalOwner &&
+        activePlayer && (
           <TargetPlayerModal
             playerName={activePlayer.name}
             cardValue={
-              gameState.pendingTargetCard.value === 'wild_forced_swap'
+              displayState.pendingTargetCard.value === 'wild_forced_swap'
                 ? 'wild_forced_swap'
-                : gameState.pendingTargetCard.value === 'wild4'
+                : displayState.pendingTargetCard.value === 'wild4'
                 ? 'wild4'
                 : 'wild_targeted_draw2'
             }
-            players={gameState.players}
-            currentPlayerIndex={gameState.currentPlayerIndex}
+            players={displayState.players}
+            currentPlayerIndex={displayState.currentPlayerIndex}
             onSelectTarget={handleSelectTargetPlayer}
             onCancel={handleCancelTargetPlay}
           />
         )}
 
-      {gameState.phase === 'WILD4_CHALLENGE' &&
-        gameState.wild4Challenge &&
-        gameState.players[gameState.wild4Challenge.victimIndex]?.type === 'human' && (
+      {displayState.phase === 'WILD4_CHALLENGE' &&
+        displayState.wild4Challenge &&
+        (isOnlineGame
+          ? displayState.wild4Challenge.victimIndex === displayState.viewingPlayerIndex
+          : displayState.players[displayState.wild4Challenge.victimIndex]?.type === 'human') && (
           <Wild4ChallengeModal
-            challenge={gameState.wild4Challenge}
-            offenderName={gameState.players[gameState.wild4Challenge.offenderIndex].name}
-            victimName={gameState.players[gameState.wild4Challenge.victimIndex].name}
-            colorblindSymbols={settings.colorblindSymbols}
+            challenge={displayState.wild4Challenge}
+            offenderName={displayState.players[displayState.wild4Challenge.offenderIndex].name}
+            victimName={displayState.players[displayState.wild4Challenge.victimIndex].name}
+            colorblindSymbols={effectiveSettings.colorblindSymbols}
             onDecision={handleWild4ChallengeDecision}
           />
         )}
 
-      {gameState.phase === 'PASS_DEVICE' && activePlayer && (
+      {!isOnlineGame && displayState.phase === 'PASS_DEVICE' && activePlayer && (
         <PassDeviceCurtain
           nextPlayerName={activePlayer.name}
           onReveal={handleRevealAfterPass}
         />
       )}
 
-      {(gameState.phase === 'ROUND_OVER' || gameState.phase === 'MATCH_OVER') &&
-        gameState.roundSummary && (
+      {(displayState.phase === 'ROUND_OVER' || displayState.phase === 'MATCH_OVER') &&
+        displayState.roundSummary && (
           <RoundSummaryModal
-            summary={gameState.roundSummary}
-            isMatchOver={gameState.phase === 'MATCH_OVER'}
-            targetScore={settings.targetScore}
-            colorblindSymbols={settings.colorblindSymbols}
+            summary={displayState.roundSummary}
+            isMatchOver={displayState.phase === 'MATCH_OVER'}
+            targetScore={effectiveSettings.targetScore}
+            colorblindSymbols={effectiveSettings.colorblindSymbols}
+            isOnlineRoom={isOnlineGame}
+            isOnlineHost={isOnlineHost}
             onNextRound={handleNextRound}
             onNewMatch={handleNewMatch}
             onBackToLobby={handleExitToLobby}
@@ -2373,11 +922,11 @@ export default function App() {
       <RulesModal
         open={rulesOpen}
         defaultTab={
-          settings.gameMode === 'flex'
+          effectiveSettings.gameMode === 'flex'
             ? 'flex'
-            : settings.gameMode === 'all_wild'
+            : effectiveSettings.gameMode === 'all_wild'
             ? 'all_wild'
-            : settings.gameMode === 'flip'
+            : effectiveSettings.gameMode === 'flip'
             ? 'flip'
             : 'classic'
         }
