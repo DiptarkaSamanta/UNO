@@ -1,0 +1,6 @@
+{
+  "name": "UNO Tabletop 3D",
+  "description": "A tactile 3D-perspective UNO card game for 2 to 4 players with human and bot seats, customizable lobby settings, and strict official 108-card rules.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
